@@ -1178,6 +1178,127 @@ async function main() {
       }
 
     console.log('HARDENING_V126_SUITE_ALL_PASSED');
+
+      // 11. v1.2.7 Jittered Variable-Length SSE Keepalive, OaiStreamHandler Lookbehind Priming & Pre-[DONE] Giant Burst Drain:
+      let kaMode = 'fast';
+      const kaMockSrv = http.createServer(async (req, res) => {
+        // Drain incoming request body
+        for await (const _ of req) { /* consume */ }
+        if (kaMode === 'fast') {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+          res.write(`data: ${JSON.stringify({ id: 'fast-1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: '秒回无心跳' }, finish_reason: null }] })}\n\n`);
+          res.write(`data: ${JSON.stringify({ id: 'fast-1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`);
+          res.end('data: [DONE]\n\n');
+          return;
+        }
+        if (kaMode === 'slow_giant_tool_call') {
+          // Phase A: Pre-header silence (115ms > 52ms max jitter) -> triggers early 200 SSE + 2 priming frames!
+          await new Promise((r) => setTimeout(r, 115));
+          res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+          res.write(`data: ${JSON.stringify({ id: 'slow-tc-1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { reasoning_content: '<!--sp:test_sig:p:0:s-->\n深度思考架构...' }, finish_reason: null }] })}\n\n`);
+          // Phase B: Mid-stream silence while Gemini builds a 30KB atomic functionCall JSON (115ms > 52ms)!
+          await new Promise((r) => setTimeout(r, 115));
+          const bigScript = 'X'.repeat(30000);
+          const tcChunk = {
+            id: 'slow-tc-1',
+            object: 'chat.completion.chunk',
+            choices: [{
+              index: 0,
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: 'call_giant_30kb',
+                  type: 'function',
+                  function: { name: 'vcptools', arguments: JSON.stringify({ tool_name: 'FileOperator', command: 'WriteFile', content: bigScript }) },
+                  extra_content: { google: { thought_signature: 'sig_giant_30kb' } },
+                }],
+              },
+              finish_reason: 'tool_calls',
+            }],
+          };
+          // Burst giant chunk + [DONE] in the exact same write/end turn!
+          res.end(`data: ${JSON.stringify(tcChunk)}\n\ndata: [DONE]\n\n`);
+          return;
+        }
+        if (kaMode === 'slow_preheader_503') {
+          await new Promise((r) => setTimeout(r, 85));
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'Upstream overloaded after slow connect' } }));
+          return;
+        }
+      });
+      await new Promise((resolve) => kaMockSrv.listen(0, '127.0.0.1', resolve));
+      const kaMockUrl = `http://127.0.0.1:${kaMockSrv.address().port}`;
+      const kaGuardSrv = await startAgyChainGuardServer({
+        upstreamUrl: kaMockUrl,
+        keepAliveMinMs: 38,
+        keepAliveMaxMs: 52,
+        preDoneDrainMs: 25,
+      });
+
+      try {
+        const kaSys = { role: 'system', content: '当前聊天记录文件路径: C:\\app\\vcp\\topics\\t_keepalive_v127\\history.json\n你是Nova。' };
+        // 11a: Fast turn (<38ms) -> 0 keepalive pulses!
+        kaMode = 'fast';
+        const fastSse = await (await fetch(`${kaGuardSrv.url}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'gemini-4-carbon', stream: true, messages: [kaSys, { role: 'user', content: '快速轮次' }] }),
+        })).text();
+        assert.equal(kaGuardSrv.guard.stats.keepAlivePulsesSent, 0, 'Fast turn MUST emit 0 keepalive pulses!');
+        assert.equal(kaGuardSrv.guard.stats.keepAliveFramesSent, 0, 'Fast turn MUST emit 0 keepalive frames!');
+        assert.equal(fastSse.includes('秒回无心跳'), true);
+
+        // 11b: Slow pre-header + slow mid-stream 30KB functionCall burst + [DONE] drain
+        kaMode = 'slow_giant_tool_call';
+        const slowSys = { role: 'system', content: '当前聊天记录文件路径: C:\\app\\vcp\\topics\\t_keepalive_slow_v127\\history.json\n你是Nova。' };
+        const slowSse = await (await fetch(`${kaGuardSrv.url}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'gemini-4-carbon', stream: true, messages: [slowSys, { role: 'user', content: '生成30KB工具调用' }] }),
+        })).text();
+
+        assert.equal(kaGuardSrv.guard.stats.keepAlivePulsesSent >= 2, true, 'Slow pre-header + mid-stream turn MUST emit >=2 keepalive pulses!');
+        assert.equal(kaGuardSrv.guard.stats.keepAliveFramesSent >= 3, true, 'Initial dual priming + mid-stream pulse MUST emit >=3 keepalive frames!');
+        const dataLines = slowSse.split('\n').filter((l) => l.startsWith('data: ') && l.trim() !== 'data: [DONE]');
+        const kaLines = dataLines.filter((l) => {
+          const j = JSON.parse(l.slice(6));
+          const d = j.choices?.[0]?.delta || {};
+          return Object.keys(d).length === 0 && j.choices?.[0]?.finish_reason === null;
+        });
+        assert.equal(kaLines.length, kaGuardSrv.guard.stats.keepAliveFramesSent, 'All keepalive frames must arrive intact as valid empty-delta OpenAI chunks!');
+        const distinctLengths = new Set(kaLines.map((l) => Buffer.byteLength(l, 'utf8')));
+        assert.equal(distinctLengths.size >= 2, true, 'Keepalive frames MUST have variable byte lengths (anti-DPI padding)!');
+        assert.equal(slowSse.includes('call_giant_30kb'), true, 'Giant 30KB tool_calls chunk MUST arrive intact before [DONE]!');
+        assert.equal(slowSse.trim().endsWith('data: [DONE]'), true, 'Stream MUST terminate cleanly with data: [DONE]!');
+
+        // Verify shadow tape was NOT polluted by keepalive chunks
+        assert.equal(kaGuardSrv.guard.stats.turnsCommitted, 2, 'Both 11a and 11b turns must commit cleanly!');
+        const slowTape = [...kaGuardSrv.guard.tapes.values()].find((t) => JSON.stringify(t.committedMessages).includes('call_giant_30kb'));
+        assert.ok(slowTape, 'Slow giant tool_calls tape must exist');
+        const committedAsst = slowTape.committedMessages[slowTape.committedMessages.length - 1];
+        assert.equal(committedAsst.content, '', 'Keepalive frames MUST NOT pollute assistant content on shadow tape!');
+        assert.equal(committedAsst.tool_calls[0].function.arguments.length > 30000, true, 'Full 30KB tool arguments must be preserved on shadow tape!');
+
+        // 11c: Pre-header wait > keepalive followed by upstream HTTP 503 -> clean SSE error, zero ERR_HTTP_HEADERS_SENT crash, no dirty commit!
+        kaMode = 'slow_preheader_503';
+        const errSys = { role: 'system', content: '当前聊天记录文件路径: C:\\app\\vcp\\topics\\t_keepalive_503_v127\\history.json\n你是Nova。' };
+        const errResp = await fetch(`${kaGuardSrv.url}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'gemini-4-carbon', stream: true, messages: [errSys, { role: 'user', content: '慢连接后503' }] }),
+        });
+        assert.equal(errResp.status, 200, 'Early-committed SSE headers return 200 stream carrying error event');
+        const errSse = await errResp.text();
+        assert.equal(errSse.includes('"code":503'), true, 'Must forward 503 upstream error inside SSE payload cleanly!');
+        assert.equal(kaGuardSrv.guard.stats.turnsCommitted, 2, 'Failed 503 after early headers MUST NOT commit to shadow tape!');
+        assert.equal(kaGuardSrv.guard.stats.abortedOrFailedNotCommitted, 1, 'Must increment abortedOrFailedNotCommitted!');
+      } finally {
+        kaGuardSrv.server.close();
+        kaMockSrv.close();
+      }
+
+    console.log('HARDENING_V127_SUITE_ALL_PASSED');
     console.log(JSON.stringify(guardSrv.guard.stats, null, 2));
   } finally {
     guardSrv.server.close();

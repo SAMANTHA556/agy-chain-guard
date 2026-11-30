@@ -1,5 +1,5 @@
 [Unit]
-Description=AgyChainGuard v1.2.5 Standard OpenAI Append-Only History Adapter (Sidecar for Stravia)
+Description=AgyChainGuard v1.2.7 Standard OpenAI Append-Only History Adapter (Sidecar for Stravia)
 After=network.target caddy.service stravia.service
 Wants=stravia.service
 

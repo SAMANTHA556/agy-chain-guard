@@ -3,7 +3,7 @@ import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 
 // ============================================================================
-// agy-chain-guard.mjs (v1.2.6 Compaction-Epoch & OneRing Boundary Hardened Sidecar)
+// agy-chain-guard.mjs (v1.2.7 Jittered Variable-Length SSE Keepalive & Pre-DONE Drain Sidecar)
 // Standard OpenAI /v1/chat/completions Append-Only History Consistency Adapter
 //
 // Strict Architectural & Compliance Invariants:
@@ -34,6 +34,9 @@ import { pathToFileURL } from 'node:url';
 const DEFAULT_MAX_TAPES = 128;
 const DEFAULT_TAPE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024; // 64 MB
+const DEFAULT_KEEPALIVE_MIN_MS = 38 * 1000; // 38s lower bound (anti-metronome jitter)
+const DEFAULT_KEEPALIVE_MAX_MS = 52 * 1000; // 52s upper bound (<60s NAT & 2x safety inside 100s CF Edge)
+const DEFAULT_PRE_DONE_DRAIN_MS = 60; // 60ms drain before [DONE] for Go New-API dataChan flush
 
 const FLOWLOCK_INLINE_SH_REGEX =
   /(\[\[\/?Flowlock::(?:Start|Stop|Complete|Fail|NextHeartbeat|NextPrompt)(?:::\d+)?\]\][ \t]*)(<!--(?:sh|sp):)/gi;
@@ -69,6 +72,28 @@ const REJECTED_FINISH_REASONS = new Set([
 
 function sha16(text) {
   return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex').slice(0, 16);
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+const KEEPALIVE_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+
+export function buildVariableKeepAliveSseFrame(modelName = 'gemini') {
+  const padLen = crypto.randomInt(16, 113); // 97 distinct lengths (~148B..244B) to defeat fixed-size DPI fingerprinting
+  let suffix = '';
+  for (let i = 0; i < padLen; i++) {
+    suffix += KEEPALIVE_ALPHABET[crypto.randomInt(0, KEEPALIVE_ALPHABET.length)];
+  }
+  const payload = {
+    id: `chatcmpl-${suffix}`,
+    object: 'chat.completion.chunk',
+    created: Math.floor(Date.now() / 1000),
+    model: String(modelName || 'gemini'),
+    choices: [{ index: 0, delta: {}, finish_reason: null }],
+  };
+  return `data: ${JSON.stringify(payload)}\n\n`;
 }
 
 export function extractTextFromContent(content) {
@@ -661,6 +686,18 @@ export class AgyChainGuard {
     this.maxTapes = Number.isInteger(options.maxTapes) && options.maxTapes > 0 ? options.maxTapes : DEFAULT_MAX_TAPES;
     this.tapeTtlMs = Number.isInteger(options.tapeTtlMs) && options.tapeTtlMs > 0 ? options.tapeTtlMs : DEFAULT_TAPE_TTL_MS;
     this.maxBodyBytes = Number.isInteger(options.maxBodyBytes) && options.maxBodyBytes > 0 ? options.maxBodyBytes : DEFAULT_MAX_BODY_BYTES;
+    this.keepAliveMinMs =
+      Number.isFinite(options.keepAliveMinMs) && options.keepAliveMinMs >= 0
+        ? Math.floor(options.keepAliveMinMs)
+        : DEFAULT_KEEPALIVE_MIN_MS;
+    this.keepAliveMaxMs =
+      Number.isFinite(options.keepAliveMaxMs) && options.keepAliveMaxMs >= this.keepAliveMinMs
+        ? Math.floor(options.keepAliveMaxMs)
+        : Math.max(this.keepAliveMinMs, DEFAULT_KEEPALIVE_MAX_MS);
+    this.preDoneDrainMs =
+      Number.isFinite(options.preDoneDrainMs) && options.preDoneDrainMs >= 0
+        ? Math.floor(options.preDoneDrainMs)
+        : DEFAULT_PRE_DONE_DRAIN_MS;
     this.tapes = new Map();
     this.stats = {
       requestsTotal: 0,
@@ -681,6 +718,8 @@ export class AgyChainGuard {
       oneRingPrependsFolded: 0,
       silentToolsClosed: 0,
       flowlockCommentsShielded: 0,
+      keepAlivePulsesSent: 0,
+      keepAliveFramesSent: 0,
       turnsCommitted: 0,
       abortedOrFailedNotCommitted: 0,
       rejectReasons: {
@@ -1397,9 +1436,11 @@ export function startAgyChainGuardServer(options = {}) {
         JSON.stringify(
           {
             ok: true,
-            version: '1.2.6',
+            version: '1.2.7',
             upstreamUrl: guard.upstreamUrl,
             midTopicPolicy: guard.midTopicPolicy,
+            keepAliveRangeMs: [guard.keepAliveMinMs, guard.keepAliveMaxMs],
+            preDoneDrainMs: guard.preDoneDrainMs,
             activeTapes: guard.tapes.size,
             maxTapes: guard.maxTapes,
             stats: guard.stats,
@@ -1447,11 +1488,80 @@ export function startAgyChainGuardServer(options = {}) {
       const auth = req.headers.authorization || '';
       const plan = guard.normalizeOutboundRequest(body, auth);
 
+      let sseHeadersCommitted = false;
+      let downstreamDataFramesCount = 0;
+      let keepAliveTimer = null;
+      let keepAliveStopped = false;
+      const streamModelName = String(body.model || plan.outboundBody?.model || 'gemini');
+
+      const safeResWrite = (chunkStr) => {
+        if (!res.writableEnded && !res.destroyed) {
+          try {
+            res.write(chunkStr);
+          } catch {
+            // Downstream Go/SSE client may close socket right after [DONE]
+          }
+        }
+      };
+
+      const commitSseHeaders = (statusCode = 200) => {
+        if (!sseHeadersCommitted && !res.headersSent && !res.writableEnded && !res.destroyed) {
+          sseHeadersCommitted = true;
+          res.writeHead(statusCode, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no',
+          });
+        }
+      };
+
+      const stopKeepAlive = () => {
+        keepAliveStopped = true;
+        if (keepAliveTimer) {
+          clearTimeout(keepAliveTimer);
+          keepAliveTimer = null;
+        }
+      };
+
+      const sampleKeepAliveDelayMs = () => {
+        if (guard.keepAliveMaxMs <= guard.keepAliveMinMs) return guard.keepAliveMinMs;
+        return crypto.randomInt(guard.keepAliveMinMs, guard.keepAliveMaxMs + 1);
+      };
+
+      const resetKeepAlive = () => {
+        if (!body.stream || keepAliveStopped || guard.keepAliveMinMs <= 0 || clientClosedEarly) return;
+        if (keepAliveTimer) clearTimeout(keepAliveTimer);
+        keepAliveTimer = setTimeout(() => {
+          keepAliveTimer = null;
+          if (keepAliveStopped || clientClosedEarly || res.writableEnded || res.destroyed) return;
+          commitSseHeaders(200);
+          // New-API OaiStreamHandler holds a 1-chunk lookbehind buffer (lastStreamData).
+          // When zero data frames have been sent downstream yet, emit 2 variable-length frames
+          // so Frame #1 immediately flushes out of lastStreamData onto the Tunnel socket!
+          const framesToEmit = downstreamDataFramesCount === 0 ? 2 : 1;
+          guard.stats.keepAlivePulsesSent++;
+          for (let i = 0; i < framesToEmit; i++) {
+            safeResWrite(buildVariableKeepAliveSseFrame(streamModelName));
+            downstreamDataFramesCount++;
+            guard.stats.keepAliveFramesSent++;
+          }
+          resetKeepAlive();
+        }, sampleKeepAliveDelayMs());
+        keepAliveTimer.unref?.();
+      };
+
+      res.on('close', stopKeepAlive);
+
       try {
         const upHeaders = buildPassthroughHeaders(req.headers);
         delete upHeaders['content-type'];
         delete upHeaders['Content-Type'];
         upHeaders['content-type'] = 'application/json';
+
+        if (body.stream) {
+          resetKeepAlive();
+        }
 
         const upResp = await fetch(`${guard.upstreamUrl}${req.url}`, {
           method: 'POST',
@@ -1461,6 +1571,7 @@ export function startAgyChainGuardServer(options = {}) {
         });
 
         if (!body.stream) {
+          stopKeepAlive();
           const respText = await upResp.text();
           let parsedJson = null;
           try {
@@ -1507,21 +1618,30 @@ export function startAgyChainGuardServer(options = {}) {
 
         const upContentType = (upResp.headers.get('content-type') || '').toLowerCase();
         if (!upResp.ok || !upContentType.includes('text/event-stream')) {
+          stopKeepAlive();
           const errText = await upResp.text();
           guard.recordAbortedOrFailedTurn();
-          res.writeHead(upResp.status, {
-            'Content-Type': upResp.headers.get('content-type') || 'application/json; charset=utf-8',
-          });
-          res.end(errText);
+          if (!sseHeadersCommitted && !res.headersSent) {
+            res.writeHead(upResp.status, {
+              'Content-Type': upResp.headers.get('content-type') || 'application/json; charset=utf-8',
+            });
+            res.end(errText);
+          } else {
+            const errPayload = {
+              error: {
+                message: errText ? errText.slice(0, 1000) : `Upstream HTTP ${upResp.status}`,
+                type: 'upstream_error',
+                code: upResp.status,
+              },
+            };
+            safeResWrite(`data: ${JSON.stringify(errPayload)}\n\ndata: [DONE]\n\n`);
+            downstreamCompleted = true;
+            if (!res.writableEnded && !res.destroyed) res.end();
+          }
           return;
         }
 
-        res.writeHead(upResp.status, {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-cache, no-transform',
-          Connection: 'keep-alive',
-          'X-Accel-Buffering': 'no',
-        });
+        commitSseHeaders(upResp.status);
 
         let reasoningAcc = '';
         let contentAcc = '';
@@ -1532,17 +1652,7 @@ export function startAgyChainGuardServer(options = {}) {
         let sawSseError = false;
         let streamReadError = false;
 
-        const safeResWrite = (chunkStr) => {
-          if (!res.writableEnded && !res.destroyed) {
-            try {
-              res.write(chunkStr);
-            } catch {
-              // Downstream Go/SSE client may close socket right after [DONE]
-            }
-          }
-        };
-
-        const processAndForwardSseLine = (rawLine) => {
+        const processAndForwardSseLine = async (rawLine) => {
           const trimmed = rawLine.trim();
           if (!trimmed) {
             safeResWrite('\n');
@@ -1564,12 +1674,19 @@ export function startAgyChainGuardServer(options = {}) {
             return;
           }
           if (payload === '[DONE]') {
+            stopKeepAlive();
             sawDone = true;
+            // Allow Go New-API's async dataHandler goroutine to drain dataChan & flush large
+            // tool_calls chunks before scanner hits [DONE] and closes stopChan!
+            if (guard.preDoneDrainMs > 0 && !clientClosedEarly) {
+              await sleepMs(guard.preDoneDrainMs);
+            }
             downstreamCompleted = true;
             safeResWrite(`${rawLine}\n`);
             return;
           }
 
+          downstreamDataFramesCount++;
           let outLine = rawLine;
           try {
             const parsed = JSON.parse(payload);
@@ -1639,26 +1756,32 @@ export function startAgyChainGuardServer(options = {}) {
           while (true) {
             const { done, value } = await reader.read();
             if (done) break;
+            resetKeepAlive();
             sseBuf += decoder.decode(value, { stream: true });
             const lines = sseBuf.split('\n');
             sseBuf = lines.pop() || '';
             for (const line of lines) {
-              processAndForwardSseLine(line);
+              await processAndForwardSseLine(line);
             }
           }
           sseBuf += decoder.decode();
           if (sseBuf.length > 0) {
             const remLines = sseBuf.split('\n');
             for (const line of remLines) {
-              processAndForwardSseLine(line);
+              await processAndForwardSseLine(line);
             }
           }
         } catch {
           if (!sawDone) {
             streamReadError = true;
           }
+        } finally {
+          stopKeepAlive();
         }
 
+        if (sawDone && guard.preDoneDrainMs > 0 && !clientClosedEarly) {
+          await sleepMs(Math.min(25, guard.preDoneDrainMs));
+        }
         downstreamCompleted = true;
         if (!res.writableEnded && !res.destroyed) {
           res.end();
@@ -1693,6 +1816,7 @@ export function startAgyChainGuardServer(options = {}) {
           guard.recordAbortedOrFailedTurn();
         }
       } catch (err) {
+        stopKeepAlive();
         guard.recordAbortedOrFailedTurn();
         if (!res.headersSent) {
           const code = clientClosedEarly ? 499 : 502;
@@ -1754,6 +1878,9 @@ function parseCliArgs(argv) {
     midTopicPolicy: process.env.AGY_GUARD_MID_TOPIC_POLICY || 'bootstrap_fresh_context',
     maxTapes: Number(process.env.AGY_GUARD_MAX_TAPES || DEFAULT_MAX_TAPES),
     maxBodyMb: Number(process.env.AGY_GUARD_MAX_BODY_MB || 64),
+    keepAliveMinMs: Number(process.env.AGY_GUARD_KEEPALIVE_MIN_MS ?? DEFAULT_KEEPALIVE_MIN_MS),
+    keepAliveMaxMs: Number(process.env.AGY_GUARD_KEEPALIVE_MAX_MS ?? DEFAULT_KEEPALIVE_MAX_MS),
+    preDoneDrainMs: Number(process.env.AGY_GUARD_PRE_DONE_DRAIN_MS ?? DEFAULT_PRE_DONE_DRAIN_MS),
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -1775,6 +1902,12 @@ function parseCliArgs(argv) {
       opts.maxTapes = Number(argv[++i]);
     } else if (arg === '--max-body-mb' && argv[i + 1]) {
       opts.maxBodyMb = Number(argv[++i]);
+    } else if (arg === '--keepalive-min-ms' && argv[i + 1]) {
+      opts.keepAliveMinMs = Number(argv[++i]);
+    } else if (arg === '--keepalive-max-ms' && argv[i + 1]) {
+      opts.keepAliveMaxMs = Number(argv[++i]);
+    } else if (arg === '--pre-done-drain-ms' && argv[i + 1]) {
+      opts.preDoneDrainMs = Number(argv[++i]);
     }
   }
 
@@ -1785,6 +1918,9 @@ function parseCliArgs(argv) {
     midTopicPolicy: opts.midTopicPolicy,
     maxTapes: opts.maxTapes,
     maxBodyBytes: opts.maxBodyMb * 1024 * 1024,
+    keepAliveMinMs: opts.keepAliveMinMs,
+    keepAliveMaxMs: opts.keepAliveMaxMs,
+    preDoneDrainMs: opts.preDoneDrainMs,
   };
 }
 
@@ -1796,7 +1932,7 @@ if (isMainModule) {
   startAgyChainGuardServer(cliOpts)
     .then(({ url, guard }) => {
       console.log(
-        `[agy-chain-guard v1.2.6] listening on ${url} -> upstream ${guard.upstreamUrl} (midTopicPolicy=${guard.midTopicPolicy}, maxTapes=${guard.maxTapes})`
+        `[agy-chain-guard v1.2.7] listening on ${url} -> upstream ${guard.upstreamUrl} (midTopicPolicy=${guard.midTopicPolicy}, maxTapes=${guard.maxTapes}, keepAlive=${guard.keepAliveMinMs}-${guard.keepAliveMaxMs}ms, drain=${guard.preDoneDrainMs}ms)`
       );
       const shutdown = (sig) => {
         console.log(`[agy-chain-guard] received ${sig}, shutting down cleanly...`);

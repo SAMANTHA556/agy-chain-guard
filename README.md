@@ -1,4 +1,4 @@
-# AgyChainGuard (`v1.2.6`)
+# AgyChainGuard (`v1.2.7`)
 
 **面向 VCPChat / 动态提示词客户端与 StraviaPlatform (`v0.7.8` / `v0.7.9+`) 的零依赖标准 OpenAI 只追加历史一致性边车垫片（Append-Only Shadow Tape Sidecar）。**
 
@@ -46,7 +46,7 @@ node test/test-guard-hardening.mjs
 
 ### 3.2 推荐拓扑串联方式
 ```text
-VCPChat / New-API  --->  http://127.0.0.1:23472 (AgyChainGuard v1.2.6)
+VCPChat / New-API  --->  http://127.0.0.1:23472 (AgyChainGuard v1.2.7)
                               │
                               ▼
                          http://127.0.0.1:23471 (StraviaPlatform / 前置反代)
@@ -116,13 +116,18 @@ sudo ./deploy/install-linux.sh
 - **Cross-Model Compaction Epoch Synchronization (`evictStaleCompactionEpochTapes`)**: Scopes sibling-tape detection to the active `compactionEpochFp` and automatically evicts stale pre-compaction sibling model tapes upon committing a post-compaction turn, eliminating false rewinds when switching back to a previously used model after compaction.
 - **Verbatim `<context_checkpoint>` Preservation**: Exempts `isContextCheckpointMessage` from `stripEphemeralUserDecorations` in `computeAnchorFingerprint` and `formatMessageForTranscript` so literal audit tokens (e.g. `[本信息由VCPChat客户端注入]...[临时注入结束]`) recorded inside checkpoints are never stripped during cross-model handoffs.
 
+## v1.2.7 Jittered Variable-Length SSE Keepalive & Pre-`[DONE]` Drain Changelog
+- **Anti-Metronome Jittered SSE Keepalive (`38s ~ 52s` uniform crypto-random interval)**: Protects long thinking & giant atomic `functionCall` JSON generation windows across Cloudflare Tunnel (`100s` edge idle ceiling) and local transparent NAT/proxies (`60s` idle window) with two full safety margins inside `100s`, while triggering **0** keepalive frames on normal `<38s` turns.
+- **Anti-DPI Variable-Length Payload (`buildVariableKeepAliveSseFrame`)**: Randomizes the alphanumeric `chatcmpl-*` chunk ID length across `97` distinct sizes (`~148B..244B`) inside a strict standard OpenAI `delta: {}` SSE frame, defeating constant-length side-channel fingerprinting while passing downstream `data:` scanners (including Go `New-API`'s `OaiStreamHandler` 1-chunk `lastStreamData` lookbehind buffer via dual-frame initial priming) and leaving shadow tapes & signatures 100% untouched.
+- **Pre-`[DONE]` Drain Window (`60ms` default)**: Waits `60ms` before emitting `data: [DONE]` so downstream async relay handlers finish marshalling & flushing multi-tens-of-kilobyte `tool_calls` payloads before closing `stopChan`.
+
 ---
 
 ## 6. 仓库目录结构与完整验证矩阵
 
 ```text
 agy-chain-guard/
-├── agy-chain-guard.mjs            # 零依赖核心边车网关 (v1.2.6)
+├── agy-chain-guard.mjs            # 零依赖核心边车网关 (v1.2.7)
 ├── package.json                   # Node >= 18 ESM 脚本入口
 ├── deploy/
 │   └── agy-chain-guard.service    # Linux systemd 守护单元模板
@@ -130,7 +135,7 @@ agy-chain-guard/
 │   ├── stravia-canonical-core.mjs # Stravia Canonical IR / SHA-256 前缀哈希自校准内核
 │   └── stravia-v078-sim.mjs       # GenerationChain / PromptAdmission / Antigravity 状态机模拟器
 └── test/
-    ├── test-guard-hardening.mjs   # v1.2.0 ~ v1.2.6 全量单元与边界加固套件
+    ├── test-guard-hardening.mjs   # v1.2.0 ~ v1.2.7 全量单元与边界加固套件
     ├── test-ab-vcpchat-matrix.mjs # 裸连 vs 边车 6 步工作负载与回滚 DAG A/B 对比矩阵
     └── test-cross-model-sim.mjs   # A -> B -> A -> B 跨模型双 DAG 交接与增量同步模拟验证
 ```
