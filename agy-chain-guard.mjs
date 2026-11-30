@@ -3,7 +3,7 @@ import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 
 // ============================================================================
-// agy-chain-guard.mjs (v1.2.5 Error-Bubble Filter & Cross-Model Continuity Hardened Sidecar)
+// agy-chain-guard.mjs (v1.2.6 Compaction-Epoch & OneRing Boundary Hardened Sidecar)
 // Standard OpenAI /v1/chat/completions Append-Only History Consistency Adapter
 //
 // Strict Architectural & Compliance Invariants:
@@ -103,6 +103,10 @@ export function stripEphemeralUserDecorations(rawText) {
 }
 
 export function computeAnchorFingerprint(msg) {
+  if (isContextCheckpointMessage(msg)) {
+    const cpText = String(extractTextFromContent(msg?.content) || '').trim();
+    return sha16(`ckpt:${cpText}`);
+  }
   const content = msg?.content;
   const rawText = extractTextFromContent(content);
   const autoShotMatches = rawText ? [...String(rawText).matchAll(AUTO_SCREENSHOT_HEADER_REGEX)] : [];
@@ -325,6 +329,32 @@ export function findLastConversationStartIndex(messages) {
   return -1;
 }
 
+export function findLastContextCheckpointIndex(messages) {
+  if (!Array.isArray(messages)) return -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (isContextCheckpointMessage(messages[i])) return i;
+  }
+  return -1;
+}
+
+export function extractCompactionEpochFp(messages) {
+  const idx = findLastContextCheckpointIndex(messages);
+  if (idx === -1) return null;
+  return computeAnchorFingerprint(messages[idx]);
+}
+
+export function findOneRingPrependBoundary(messages) {
+  const convStartIdx = findLastConversationStartIndex(messages);
+  if (convStartIdx <= 0) return -1;
+  const lastCheckpointIdx = findLastContextCheckpointIndex(messages);
+  if (lastCheckpointIdx !== -1 && convStartIdx > lastCheckpointIdx) {
+    // Post-compaction turns after <context_checkpoint> belong to the active topic;
+    // cross-topic OneRing prepends can only exist strictly before the checkpoint.
+    return lastCheckpointIdx;
+  }
+  return convStartIdx;
+}
+
 function extractNovelTrayDelta(trayText, seenBlockHashes) {
   if (!trayText) return '';
   const paragraphs = trayText.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
@@ -447,6 +477,11 @@ export function formatMessageForTranscript(msg) {
     return '[TOOL_MEDIA]: ' + label;
   }
 
+  if (isContextCheckpointMessage(msg)) {
+    const cpClean = stripForeignStreamAnnotations(extractTextFromContent(msg.content));
+    return cpClean ? '[CONTEXT_CHECKPOINT]:\n' + cpClean : '';
+  }
+
   if (msg.role === 'user') {
     const rawText = extractTextFromContent(msg.content);
     const autoShotMatches = rawText ? [...String(rawText).matchAll(AUTO_SCREENSHOT_HEADER_REGEX)] : [];
@@ -487,12 +522,12 @@ export function formatTranscriptMessages(msgs) {
 
 function extractDurableUserAnchors(messages) {
   const anchors = [];
-  const convStartIdx = findLastConversationStartIndex(messages);
+  const prependBoundaryIdx = findOneRingPrependBoundary(messages);
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i];
     if (!m || m.role === 'system' || m.role === 'developer') continue;
     if (m.role === 'tool' || m.role === 'assistant') continue;
-    if (convStartIdx > 0 && i < convStartIdx && !isContextCheckpointMessage(m)) continue;
+    if (prependBoundaryIdx > 0 && i < prependBoundaryIdx && !isContextCheckpointMessage(m)) continue;
     if (isTransientOneRingNotice(m)) continue;
     if (isTransientTrayMessage(m)) continue;
     if (isBackendTextToolPayloadUser(m)) continue;
@@ -631,6 +666,8 @@ export class AgyChainGuard {
       requestsTotal: 0,
       tapesCreated: 0,
       tapesEvicted: 0,
+      compactionResets: 0,
+      compactionSiblingTapesEvicted: 0,
       rewindsDetected: 0,
       midTopicWarnings: 0,
       midTopicBootstrapped: 0,
@@ -681,19 +718,38 @@ export class AgyChainGuard {
     this.pruneExpiredAndExcessTapes(tapeState.updatedAt);
   }
 
-  hasSiblingModelTape(baseTopicScope, currentModel) {
+  hasSiblingModelTape(baseTopicScope, currentModel, compactionEpochFp = null) {
     if (!baseTopicScope) return false;
     const targetModel = String(currentModel || 'default').trim();
+    const targetEpoch = compactionEpochFp ?? null;
     for (const tape of this.tapes.values()) {
       if (
         tape &&
         tape.baseTopicScope === baseTopicScope &&
+        (tape.compactionEpochFp ?? null) === targetEpoch &&
         String(tape.frozenModel || 'default').trim() !== targetModel
       ) {
         return true;
       }
     }
     return false;
+  }
+
+  evictStaleCompactionEpochTapes(baseTopicScope, activeEpochFp, keepTopicKey = null) {
+    if (!baseTopicScope || !activeEpochFp) return 0;
+    let evicted = 0;
+    for (const [k, tape] of this.tapes.entries()) {
+      if (k === keepTopicKey) continue;
+      if (
+        tape &&
+        tape.baseTopicScope === baseTopicScope &&
+        (tape.compactionEpochFp ?? null) !== activeEpochFp
+      ) {
+        this.tapes.delete(k);
+        evicted++;
+      }
+    }
+    return evicted;
   }
 
   normalizeOutboundRequest(body, authHeader = '') {
@@ -711,6 +767,7 @@ export class AgyChainGuard {
     const latestOneRingNotice = oneRingTailNotices.length > 0
       ? extractTextFromContent(oneRingTailNotices[oneRingTailNotices.length - 1].content).trim()
       : '';
+    const currentCompactionEpoch = extractCompactionEpochFp(msgs);
     const userAnchors = extractDurableUserAnchors(msgs);
 
     const trailingTools = [];
@@ -742,6 +799,7 @@ export class AgyChainGuard {
       ? {
           topicKey: existingTape.topicKey,
           baseTopicScope: existingTape.baseTopicScope || baseTopicScope,
+          compactionEpochFp: existingTape.compactionEpochFp ?? null,
           frozenModel: existingTape.frozenModel,
           frozenSystemMessages: structuredClone(existingTape.frozenSystemMessages),
           frozenSystemJoined: existingTape.frozenSystemJoined,
@@ -756,6 +814,7 @@ export class AgyChainGuard {
 
     const pendingStats = {
       isNewTape: false,
+      isCompactionReset: false,
       isRewind: false,
       isMidTopicBootstrap: false,
       isCrossModelHandoff: false,
@@ -769,6 +828,16 @@ export class AgyChainGuard {
       danglingToolsClosed: 0,
       errorBubblesFiltered: 0,
     };
+
+    if (
+      workingTape &&
+      !isToolLoopContinuation &&
+      currentCompactionEpoch &&
+      (workingTape.compactionEpochFp ?? null) !== currentCompactionEpoch
+    ) {
+      pendingStats.isCompactionReset = true;
+      workingTape = null;
+    }
 
     if (workingTape && !isToolLoopContinuation) {
       let commonAnchors = 0;
@@ -802,15 +871,15 @@ export class AgyChainGuard {
 
     if (!workingTape) {
       pendingStats.isNewTape = true;
-      const convStartIdx = findLastConversationStartIndex(msgs);
+      const prependBoundaryIdx = findOneRingPrependBoundary(msgs);
       const oneRingPrependMsgs = [];
       const topicScopedMsgs = [];
       for (let i = 0; i < msgs.length; i++) {
         const m = msgs[i];
         if (!m) continue;
         if (
-          convStartIdx > 0 &&
-          i < convStartIdx &&
+          prependBoundaryIdx > 0 &&
+          i < prependBoundaryIdx &&
           m.role !== 'system' &&
           m.role !== 'developer' &&
           !isContextCheckpointMessage(m) &&
@@ -838,13 +907,18 @@ export class AgyChainGuard {
             isBackendTextToolPayloadUser(m) ||
             isFrontendToolSummaryUser(m))
       );
-      const siblingModelExists = this.hasSiblingModelTape(baseTopicScope, body.model);
+      const siblingModelExists = this.hasSiblingModelTape(
+        baseTopicScope,
+        body.model,
+        currentCompactionEpoch
+      );
       const shouldBootstrapFresh =
         hasPriorHistory && (this.midTopicPolicy === 'bootstrap_fresh_context' || siblingModelExists);
 
       workingTape = {
         topicKey,
         baseTopicScope,
+        compactionEpochFp: currentCompactionEpoch,
         frozenModel: body.model,
         frozenSystemMessages: incomingSysMsgs,
         frozenSystemJoined: currentSysJoined,
@@ -1164,6 +1238,7 @@ export class AgyChainGuard {
     } = plan;
 
     if (pendingStats.isNewTape) this.stats.tapesCreated++;
+    if (pendingStats.isCompactionReset) this.stats.compactionResets++;
     if (pendingStats.isRewind) this.stats.rewindsDetected++;
     if (pendingStats.isMidTopicBootstrap) this.stats.midTopicBootstrapped++;
     if (pendingStats.isCrossModelHandoff) this.stats.crossModelHandoffs++;
@@ -1228,6 +1303,16 @@ export class AgyChainGuard {
       });
     }
 
+    if (stagedTape.compactionEpochFp) {
+      const staleEvicted = this.evictStaleCompactionEpochTapes(
+        stagedTape.baseTopicScope,
+        stagedTape.compactionEpochFp,
+        topicKey
+      );
+      if (staleEvicted > 0) {
+        this.stats.compactionSiblingTapesEvicted += staleEvicted;
+      }
+    }
     this.touchTape(topicKey, stagedTape);
   }
 
@@ -1312,7 +1397,7 @@ export function startAgyChainGuardServer(options = {}) {
         JSON.stringify(
           {
             ok: true,
-            version: '1.2.5',
+            version: '1.2.6',
             upstreamUrl: guard.upstreamUrl,
             midTopicPolicy: guard.midTopicPolicy,
             activeTapes: guard.tapes.size,
@@ -1711,7 +1796,7 @@ if (isMainModule) {
   startAgyChainGuardServer(cliOpts)
     .then(({ url, guard }) => {
       console.log(
-        `[agy-chain-guard v1.2.5] listening on ${url} -> upstream ${guard.upstreamUrl} (midTopicPolicy=${guard.midTopicPolicy}, maxTapes=${guard.maxTapes})`
+        `[agy-chain-guard v1.2.6] listening on ${url} -> upstream ${guard.upstreamUrl} (midTopicPolicy=${guard.midTopicPolicy}, maxTapes=${guard.maxTapes})`
       );
       const shutdown = (sig) => {
         console.log(`[agy-chain-guard] received ${sig}, shutting down cleanly...`);

@@ -1051,6 +1051,133 @@ async function main() {
 
     console.log('HARDENING_V124_SUITE_ALL_PASSED');
     console.log('HARDENING_V125_SUITE_ALL_PASSED');
+
+      // 10. v1.2.6 Context-Compaction Epoch, Post-Compaction OneRing Start, Sibling Eviction & Checkpoint Verbatim Guard:
+      const cmpGuardSrv = await startAgyChainGuardServer({ upstreamUrl: mockUp.url, maxTapes: 16 });
+      try {
+        const cmpSys = { role: 'system', content: '当前聊天记录文件路径: C:\\app\\vcp\\topics\\t_compaction_v126\\history.json\n你是Nova。' };
+        const cmpU1 = { role: 'user', content: '压缩前第1轮：在 carbon 上讨论架构' };
+        mockUp.setMode('ok');
+        await (await fetch(`${cmpGuardSrv.url}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'gemini-4-carbon', stream: true, messages: [cmpSys, cmpU1] }),
+        })).text();
+        const cmpA1 = { role: 'assistant', content: '压缩前第1轮 carbon 回复' };
+
+        // Model B (hydrogen) also participates BEFORE compaction -> creates sibling tape in epoch=null
+        const cmpU2 = { role: 'user', content: '压缩前第2轮：切到 hydrogen 补充审查' };
+        await (await fetch(`${cmpGuardSrv.url}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'gemini-4-hydrogen', stream: true, messages: [cmpSys, cmpU1, cmpA1, cmpU2] }),
+        })).text();
+        assert.equal(cmpGuardSrv.guard.tapes.size, 2, 'Both carbon and hydrogen tapes should exist pre-compaction');
+
+        // 10a & 10c: VChat triggers Context Compaction #1 (containing literal client-inject audit strings!)
+        const ckpt1 = {
+          role: 'user',
+          content: '[系统提示:][VCHAT上下文智能压缩块]\n<context_checkpoint>\n### 审计快照 1\n保留字面量：[本信息由VCPChat客户端注入]MUST_SURVIVE_VERBATIM_126[临时注入结束]\n【节点 Master 窗口深度感知数据】\nMUST_SURVIVE_WINDOW_126\n</context_checkpoint>',
+        };
+        const postU1 = { role: 'user', content: '压缩后第1轮：回到 carbon 继续推进' };
+        await (await fetch(`${cmpGuardSrv.url}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'gemini-4-carbon', stream: true, messages: [cmpSys, ckpt1, postU1] }),
+        })).text();
+        const postA1 = { role: 'assistant', content: '压缩后第1轮 carbon 回复' };
+
+        assert.equal(cmpGuardSrv.guard.stats.compactionResets, 1, 'Compaction rollover MUST increment compactionResets!');
+        assert.equal(cmpGuardSrv.guard.stats.rewindsDetected, 0, 'Compaction rollover MUST NOT increment rewindsDetected!');
+        assert.equal(
+          cmpGuardSrv.guard.stats.compactionSiblingTapesEvicted,
+          1,
+          'Committing post-compaction turn on carbon MUST evict stale pre-compaction hydrogen sibling tape!'
+        );
+        assert.equal(cmpGuardSrv.guard.tapes.size, 1, 'Only active epoch carbon tape should remain');
+
+        // 10b: Post-compaction Turn 2 receives OneRing ";这是一个新对话的起点" tag (exact 23:29 live scenario!)
+        const postU2WithOneRingStart = {
+          role: 'user',
+          content: '压缩后第2轮：带 OneRing 起点尾注的新问题\n[OneRing通知:Sam于2026-12-01 00:01:00发送于VCPChat；这是一个新对话的起点]',
+        };
+        await (await fetch(`${cmpGuardSrv.url}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: 'gemini-4-carbon',
+            stream: true,
+            messages: [cmpSys, ckpt1, postU1, postA1, postU2WithOneRingStart],
+          }),
+        })).text();
+        const postA2 = { role: 'assistant', content: '压缩后第2轮 carbon 回复' };
+
+        const sentPost2 = mockUp.capturedBodies[mockUp.capturedBodies.length - 1];
+        assert.equal(cmpGuardSrv.guard.stats.rewindsDetected, 0, 'OneRing start tag after checkpoint MUST NOT trigger false rewind!');
+        assert.equal(sentPost2.messages.length, 5, 'Must preserve [sys, ckpt1, postU1, postA1, postU2] intact on tape!');
+        assert.equal(JSON.stringify(sentPost2.messages).includes('压缩后第1轮：回到 carbon 继续推进'), true);
+
+        // 10c & 10d: Switch back to Model B (hydrogen) after compaction -> clean fresh handoff, zero false rewind, verbatim checkpoint!
+        const postU3OnHydrogen = { role: 'user', content: '压缩后第3轮：切回 hydrogen 检查上下文' };
+        await (await fetch(`${cmpGuardSrv.url}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: 'gemini-4-hydrogen',
+            stream: true,
+            messages: [cmpSys, ckpt1, postU1, postA1, postU2WithOneRingStart, postA2, postU3OnHydrogen],
+          }),
+        })).text();
+        const sentHyd3 = mockUp.capturedBodies[mockUp.capturedBodies.length - 1];
+        assert.equal(cmpGuardSrv.guard.stats.rewindsDetected, 0, 'Switching back to hydrogen after compaction MUST NOT trigger false rewind!');
+        assert.equal(cmpGuardSrv.guard.stats.crossModelHandoffs >= 1, true, 'Must execute clean cross-model fresh handoff in new epoch!');
+        assert.equal(sentHyd3.messages.length, 2, 'Bootstrap fresh handoff must send pure [sys, user]');
+        assert.equal(
+          sentHyd3.messages[1].content.includes('MUST_SURVIVE_VERBATIM_126'),
+          true,
+          'Verbatim client-inject audit strings inside <context_checkpoint> MUST NOT be stripped!'
+        );
+        assert.equal(
+          sentHyd3.messages[1].content.includes('MUST_SURVIVE_WINDOW_126'),
+          true,
+          'Verbatim WindowSensor audit strings inside <context_checkpoint> MUST NOT be stripped!'
+        );
+
+        // Genuine user rewind AFTER compaction (user edits postU2) MUST still increment rewindsDetected!
+        const postU2Edited = { role: 'user', content: '压缩后第2轮（用户真实撤回重发版）' };
+        await (await fetch(`${cmpGuardSrv.url}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: 'gemini-4-carbon',
+            stream: true,
+            messages: [cmpSys, ckpt1, postU1, postA1, postU2Edited],
+          }),
+        })).text();
+        assert.equal(cmpGuardSrv.guard.stats.rewindsDetected, 1, 'Genuine user edit after compaction MUST still increment rewindsDetected!');
+
+        // Second consecutive compaction (ckpt1 -> ckpt2) MUST increment compactionResets to 2 and evict hydrogen ckpt1 tape!
+        const ckpt2 = {
+          role: 'user',
+          content: '[系统提示:][VCHAT上下文智能压缩块]\n<context_checkpoint>\n### 审计快照 2\n二次压缩新纪元\n</context_checkpoint>',
+        };
+        await (await fetch(`${cmpGuardSrv.url}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: 'gemini-4-carbon',
+            stream: true,
+            messages: [cmpSys, ckpt2, { role: 'user', content: '二次压缩后第1轮' }],
+          }),
+        })).text();
+        assert.equal(cmpGuardSrv.guard.stats.compactionResets, 2, 'Second compaction epoch MUST increment compactionResets to 2!');
+        assert.equal(cmpGuardSrv.guard.stats.rewindsDetected, 1, 'Second compaction epoch MUST NOT increment rewindsDetected!');
+        assert.equal(cmpGuardSrv.guard.stats.compactionSiblingTapesEvicted, 2, 'Must evict hydrogen ckpt1 sibling tape too!');
+      } finally {
+        cmpGuardSrv.server.close();
+      }
+
+    console.log('HARDENING_V126_SUITE_ALL_PASSED');
     console.log(JSON.stringify(guardSrv.guard.stats, null, 2));
   } finally {
     guardSrv.server.close();

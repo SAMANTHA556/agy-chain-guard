@@ -1,4 +1,4 @@
-# AgyChainGuard (`v1.2.5`)
+# AgyChainGuard (`v1.2.6`)
 
 **面向 VCPChat / 动态提示词客户端与 StraviaPlatform (`v0.7.8` / `v0.7.9+`) 的零依赖标准 OpenAI 只追加历史一致性边车垫片（Append-Only Shadow Tape Sidecar）。**
 
@@ -46,7 +46,7 @@ node test/test-guard-hardening.mjs
 
 ### 3.2 推荐拓扑串联方式
 ```text
-VCPChat / New-API  --->  http://127.0.0.1:23472 (AgyChainGuard v1.2.5)
+VCPChat / New-API  --->  http://127.0.0.1:23472 (AgyChainGuard v1.2.6)
                               │
                               ▼
                          http://127.0.0.1:23471 (StraviaPlatform / 前置反代)
@@ -109,13 +109,20 @@ sudo ./deploy/install-linux.sh
 - **Upstream Filter & Rejected `finish_reason` Gate (`isRejectedFinishReason` + `isErrorLikeText`)**: Blocks dirty tape commits when upstream returns HTTP 200 SSE with `finish_reason` in `content_filter / safety / prohibited_content / blocklist / recitation / error / malformed_function_call`, Gemini safety filter notices (`This request was blocked by Gemini's filters.`), or client stream-interruption banners (`**流式响应中断**:`).
 - **Aborted/Error Bubble Shield Across Same-Model & Cross-Model Continuation (`errorBubblesFiltered`)**: Prevents uncommitted client partial/error bubbles saved in `history.json` after an interrupted tool loop or filtered response from being misclassified as extra cross-model turns in `extraMsgsAfterLastAnchor`, `<cross_model_turn_sync>`, or `<prior_context_handoff>`.
 
+
+## v1.2.6 Context-Compaction Boundary & Epoch Hardening Changelog
+- **Dedicated `compactionResets` Rollover Accounting (`extractCompactionEpochFp`)**: Distinguishes normal VChat `<context_checkpoint>` context compaction rollovers (clean `new_root` fresh starts) from genuine user message edits/deletions (`rewindsDetected`).
+- **Post-Compaction OneRing Conversation-Start Guard (`findOneRingPrependBoundary`)**: Prevents post-compaction messages tagged with `[OneRing通知:...；这是一个新对话的起点]` from filtering out earlier post-compaction anchors or triggering false tape rewind truncations, while still folding any genuine cross-topic prepends strictly preceding `<context_checkpoint>`.
+- **Cross-Model Compaction Epoch Synchronization (`evictStaleCompactionEpochTapes`)**: Scopes sibling-tape detection to the active `compactionEpochFp` and automatically evicts stale pre-compaction sibling model tapes upon committing a post-compaction turn, eliminating false rewinds when switching back to a previously used model after compaction.
+- **Verbatim `<context_checkpoint>` Preservation**: Exempts `isContextCheckpointMessage` from `stripEphemeralUserDecorations` in `computeAnchorFingerprint` and `formatMessageForTranscript` so literal audit tokens (e.g. `[本信息由VCPChat客户端注入]...[临时注入结束]`) recorded inside checkpoints are never stripped during cross-model handoffs.
+
 ---
 
 ## 6. 仓库目录结构与完整验证矩阵
 
 ```text
 agy-chain-guard/
-├── agy-chain-guard.mjs            # 零依赖核心边车网关 (v1.2.5)
+├── agy-chain-guard.mjs            # 零依赖核心边车网关 (v1.2.6)
 ├── package.json                   # Node >= 18 ESM 脚本入口
 ├── deploy/
 │   └── agy-chain-guard.service    # Linux systemd 守护单元模板
@@ -123,7 +130,7 @@ agy-chain-guard/
 │   ├── stravia-canonical-core.mjs # Stravia Canonical IR / SHA-256 前缀哈希自校准内核
 │   └── stravia-v078-sim.mjs       # GenerationChain / PromptAdmission / Antigravity 状态机模拟器
 └── test/
-    ├── test-guard-hardening.mjs   # v1.2.0 ~ v1.2.5 全量单元与边界加固套件
+    ├── test-guard-hardening.mjs   # v1.2.0 ~ v1.2.6 全量单元与边界加固套件
     ├── test-ab-vcpchat-matrix.mjs # 裸连 vs 边车 6 步工作负载与回滚 DAG A/B 对比矩阵
     └── test-cross-model-sim.mjs   # A -> B -> A -> B 跨模型双 DAG 交接与增量同步模拟验证
 ```

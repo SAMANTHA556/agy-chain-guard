@@ -1,6 +1,6 @@
 {
   "name": "agy-chain-guard",
-  "version": "1.2.5",
+  "version": "1.2.6",
   "private": true,
   "type": "module",
   "description": "Zero-dependency OpenAI /v1/chat/completions Append-Only Shadow Tape Sidecar for StraviaPlatform & VCPChat",
