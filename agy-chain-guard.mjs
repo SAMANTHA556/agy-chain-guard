@@ -1,9 +1,14 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
+import os from 'node:os';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import zlib from 'node:zlib';
 
 // ============================================================================
-// agy-chain-guard.mjs (v1.2.7 Jittered Variable-Length SSE Keepalive & Pre-DONE Drain Sidecar)
+// agy-chain-guard.mjs (v1.3.10 Unified Production Hardened Sidecar)
 // Standard OpenAI /v1/chat/completions Append-Only History Consistency Adapter
 //
 // Strict Architectural & Compliance Invariants:
@@ -15,6 +20,12 @@ import { pathToFileURL } from 'node:url';
 //   NEVER dirty-write tape state or seenTrayHashes.
 // - Supports BOTH Native FC (role:"tool") AND Text Tool Loops (VCP_FC_DEBUG=false:
 //   <!-- VCP_TOOL_PAYLOAD --> & 【工具执行返回结果】) without false rewinds.
+// - Dual-view VCP text-tool ESCAPE healer (v1.3.2): heals unclosed 「始ESCAPE」
+//   before <<<[END_TOOL_REQUEST]>>> on downstream client/VCP streams while
+//   preserving 100% unmodified raw strings on upstream tape for Stravia signatures;
+//   strictly idempotent on valid outputs, fenced code blocks, and <think> regions.
+// - Supports mid-topic FC toggle (tools / tool_choice schema changes) via clean
+//   <prior_context_handoff> re-rooting so Stravia controls_digest never 400/503s.
 // - Supports VChat Flowlock ephemeral heartbeat prompts ([系统提示:] 请继续 /
 //   NextPrompt): preserved on upstream tape for turn alternation & signatures,
 //   excluded from durable history.json anchorCheckpoints so multi-step Flowlock
@@ -28,15 +39,42 @@ import { pathToFileURL } from 'node:url';
 // - Seam-safe Stravia v0.7.9 Flowlock shield: inserts a newline between
 //   [[Flowlock::...]] lines and trailing <!--sh:...-->/<!--sp:...--> comments
 //   across arbitrary SSE chunk splits while preserving exact raw strings on tape.
+// - Stravia v0.7.10 SoftLineageIndex hot-tail compaction continuity (v1.3.10):
+//   grafts 15k-30k tokens of verified recent tape turns behind <context_checkpoint>
+//   with 5 fail-closed physical anti-ban guards (Stravia process epoch probe,
+//   12h TTL cap, 380KB window cap, bare reasoning_content stripping, and
+//   thought_signature + <!--sh:...--> / strong-tail validation).
 // - Bounded memory: LRU tape eviction + idle TTL + maxBodyBytes guard.
 // ============================================================================
 
+const GUARD_VERSION = '1.3.11';
 const DEFAULT_MAX_TAPES = 128;
 const DEFAULT_TAPE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024; // 64 MB
-const DEFAULT_KEEPALIVE_MIN_MS = 38 * 1000; // 38s lower bound (anti-metronome jitter)
-const DEFAULT_KEEPALIVE_MAX_MS = 52 * 1000; // 52s upper bound (<60s NAT & 2x safety inside 100s CF Edge)
+const DEFAULT_HOT_TAIL_MIN_TOKENS = 15 * 1000; // 15k tokens lower target for retained hot tail
+const DEFAULT_HOT_TAIL_TARGET_TOKENS = 20 * 1000; // 20k tokens nominal target (inside 10k-40k band)
+const DEFAULT_HOT_TAIL_MAX_TOKENS = 30 * 1000; // 30k tokens upper target for retained hot tail
+const DEFAULT_SOFT_LINEAGE_MAX_PAYLOAD_BYTES = 380 * 1024; // 380 KB projected text ceiling (< 512 KB Stravia TailWindow)
+const DEFAULT_SOFT_LINEAGE_MAX_WIRE_BYTES = 48 * 1024 * 1024; // 48 MB raw HTTP wire ceiling (< 64 MB Stravia body limit)
+const DEFAULT_SOFT_LINEAGE_MAX_AGE_MS = 12 * 60 * 60 * 1000; // 12h ceiling (< 24h Stravia SoftLineage TTL)
+const STRAVIA_MIN_MATCH_BYTES = 256;
+const STRAVIA_MIN_ANSWER_BYTES = 64;
+const STRAVIA_SH_MARKER_REGEX = /<!--sh:([a-z0-9]{16,64})-->/gi;
+const DEFAULT_KEEPALIVE_MIN_MS = 38 * 1000; // 38s post-header lower bound (anti-metronome jitter)
+const DEFAULT_KEEPALIVE_MAX_MS = 52 * 1000; // 52s post-header upper bound (<60s NAT & inside 100s CF Edge)
+const DEFAULT_PRE_HEADER_KEEPALIVE_MIN_MS = 70 * 1000; // 70s pre-header delay (preserves <70s HTTP 5xx retry window while beating 100s CF 524)
+const DEFAULT_PRE_HEADER_KEEPALIVE_MAX_MS = 82 * 1000; // 82s pre-header upper bound (18s safety margin before 100s CF Orange Cloud cutoff)
+const DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS = 15 * 60 * 1000; // 15m (900s) upstream response headers timeout (defeats Node 22 undici 300s cliff)
+const DEFAULT_UPSTREAM_BODY_TIMEOUT_MS = 15 * 60 * 1000; // 15m (900s) upstream inter-chunk idle timeout
 const DEFAULT_PRE_DONE_DRAIN_MS = 60; // 60ms drain before [DONE] for Go New-API dataChan flush
+const DISTANT_WAKEUP_TURN_GAP = 12; // Emit ultra-light Tag recall pointer only after >=12 turns gap
+const DEFAULT_GLOBAL_SIG_CACHE_MAX = 4096; // Cross-tape fallback signature vault cap
+const DEFAULT_SNAPSHOT_DEBOUNCE_MS = 150; // Debounced atomic state snapshot flush
+
+const LEGACY_HISTORICAL_TOOL_CALL_LINE_REGEX =
+  /(?:^|\r?\n)[ \t]*\[Historical Tool Call\b[^\r\n]*\][ \t]*/gi;
+const ARCHIVED_TOOL_LOG_OPEN_TAG = '<archived_tool_execution_log>';
+const ARCHIVED_TOOL_LOG_CLOSE_TAG = '</archived_tool_execution_log>';
 
 const FLOWLOCK_INLINE_SH_REGEX =
   /(\[\[\/?Flowlock::(?:Start|Stop|Complete|Fail|NextHeartbeat|NextPrompt)(?:::\d+)?\]\][ \t]*)(<!--(?:sh|sp):)/gi;
@@ -48,6 +86,7 @@ const AUTO_SCREENSHOT_HEADER_REGEX =
   /(?:^|\n)截图成功:\s*[^\n]+\n分辨率:\s*\d+\s*×\s*\d+\s*像素/g;
 const AUTO_SCREENSHOT_BLOCK_REGEX =
   /(?:^|\n)截图成功:\s*[^\n]+\n分辨率:\s*\d+\s*×\s*\d+\s*像素[\s\S]*?(?=\n(?:截图成功:|\s*\[OneRing通知:|\s*\[本信息由VCPChat客户端注入\])|$)/g;
+
 const STREAM_SIG_COMMENT_REGEX = /<!--(?:sh|sp):[^>]*-->/gi;
 const FLOWLOCK_BLOCK_STRIP_REGEX =
   /\[\[Flowlock::NextPrompt\]\][\s\S]*?\[\[\/Flowlock::NextPrompt\]\]/gi;
@@ -57,7 +96,7 @@ const ABORTED_STREAM_WARNING_REGEX =
   /(?:^|\r?\n)+>\s*\[!WARNING\]\s*\r?\n>\s*\*\*流式响应中断\*\*:[^\n]*(?:\r?\n>[^\n]*)*/gi;
 const INLINE_ABORTED_STREAM_REGEX = /\*\*流式响应中断\*\*:\s*[^\n]*/gi;
 const GEMINI_FILTER_BLOCK_REGEX =
-  /This request was blocked by Gemini's filters\.[\s\S]*?generative-ai\/use-policy\)\.?/gi;
+  /This request was blocked by Gemini's filters\.[\s\S]*?generative-ai\/use-policy\)?\.?/gi;
 const UPSTREAM_ERROR_LINE_REGEX = /\[UPSTREAM_ERROR\][^\n]*/gi;
 const REJECTED_FINISH_REASONS = new Set([
   'content_filter',
@@ -117,6 +156,8 @@ export function stripEphemeralUserDecorations(rawText) {
   if (!rawText) return '';
   return String(rawText)
     .replace(/\[本信息由VCPChat客户端注入\][\s\S]*?\[临时注入结束\]/g, '')
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '')
+    .replace(/\[系统通知[:：]?\][\s\S]*?\[系统通知结束\]/g, '')
     .replace(/【节点\s+[^\n】]*(?:窗口深度感知数据|窗口简报|窗口感知)[^】]*】[\s\S]*?(?=\n+\s*\[OneRing通知:|\n+\s*\[附加|$)/g, '')
     .replace(/\[节点\s+[^\n\]]*窗口感知雷达[^\]]*\]/g, '')
     .replace(/\[(?:WindowSensor\s*(?:暂不可用|降级保护)[^\]]*|窗口简报暂不可用)\]/g, '')
@@ -136,7 +177,7 @@ export function computeAnchorFingerprint(msg) {
   const rawText = extractTextFromContent(content);
   const autoShotMatches = rawText ? [...String(rawText).matchAll(AUTO_SCREENSHOT_HEADER_REGEX)] : [];
   const autoShotCount = autoShotMatches.length;
-  const normalizedText = stripEphemeralUserDecorations(rawText);
+  const normalizedText = stripEphemeralUserDecorations(rawText).replace(/\[附加文件:\s*([^\]]+\.(?:png|jpe?g|gif|webp|bmp|svg|avif|ico|heic))\]/gi, "[附加图片: $1]");
 
   let nonTextParts = Array.isArray(content)
     ? content.filter((p) => p && typeof p === 'object' && p.type !== 'text')
@@ -196,6 +237,432 @@ export function shieldFlowlockStreamDelta(prevRawAcc, deltaText) {
   return { clientDelta: out, shieldedCount };
 }
 
+const VCP_TOOL_OPEN_RE = /<{2,4}\[TOOL_REQUEST\]>{2,4}/i;
+const VCP_TOOL_CLOSE_RE = /<{2,4}\[END_TOOL_REQUEST\]>{2,4}/i;
+const VCP_ESC_OPEN_RE = /[「{]始ESCAPE[」}]/i;
+const VCP_ESC_CLOSE_RE = /[「{]末ESCAPE[」}]/i;
+const VCP_THINK_TAG_RE = /<(\/?)(?:think|thought)>/i;
+
+const VCP_PARTIAL_OUTSIDE_TAIL_RE =
+  /(?:<{1,4}|<{2,4}\[(?:T(?:O(?:O(?:L(?:_(?:R(?:E(?:Q(?:U(?:E(?:S(?:T(?:\]>{0,4})?)?)?)?)?)?)?)?)?)?)?)?)?|<(?:\/?(?:t(?:h(?:i(?:n(?:k)?)?|o(?:u(?:g(?:h(?:t)?)?)?)?)?)?)?)?)$/i;
+const VCP_PARTIAL_INBLOCK_TAIL_RE =
+  /(?:<{1,4}|<{2,4}\[(?:E(?:N(?:D(?:_(?:T(?:O(?:O(?:L(?:_(?:R(?:E(?:Q(?:U(?:E(?:S(?:T(?:\]>{0,4})?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?|[「{](?:始(?:E(?:S(?:C(?:A(?:P(?:E)?)?)?)?)?)?)?)$/i;
+const VCP_PARTIAL_INESCAPE_TAIL_RE =
+  /(?:<{1,4}|<{2,4}\[(?:E(?:N(?:D(?:_(?:T(?:O(?:O(?:L(?:_(?:R(?:E(?:Q(?:U(?:E(?:S(?:T(?:\]>{0,4})?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?|[「{](?:末(?:E(?:S(?:C(?:A(?:P(?:E)?)?)?)?)?)?)?)$/i;
+
+const VCP_TRAILING_PLAIN_FIELDS_AFTER_BARE_END_RE =
+  /([「{])末([」}])((?:[ \t\r\n]*[,，]?[ \t\r\n]+[a-zA-Z_]\w*[ \t]*:[ \t]*[「{]始[」}][^「」{}]{0,240}[「{]末[」}])+[ \t\r\n,，]*)$/;
+const VCP_TRAILING_BARE_END_RE = /([「{])末([」}])([ \t\r\n,，]*)$/;
+
+function parseMarkdownFenceOpenLine(line) {
+  const m = /^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)\r?(?:\n|$)/.exec(line);
+  if (!m) return null;
+  const fenceRun = m[1];
+  const info = m[2] || '';
+  if (fenceRun[0] === '`' && info.includes('`')) return null;
+  return { char: fenceRun[0], len: fenceRun.length };
+}
+
+function isMarkdownFenceCloseLine(line, fence) {
+  if (!fence) return false;
+  const m = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*\r?(?:\n|$)/.exec(line);
+  if (!m) return false;
+  return m[1][0] === fence.char && m[1].length >= fence.len;
+}
+
+function computePartialSuffixHoldback(str, partialTailRegex, maxLookback = 32) {
+  if (!str) return 0;
+  const start = Math.max(0, str.length - maxLookback);
+  for (let i = start; i < str.length; i++) {
+    if (partialTailRegex.test(str.slice(i))) {
+      return str.length - i;
+    }
+  }
+  return 0;
+}
+
+function isGreedyAngleBoundaryAtEnd(buf, match, isFinal) {
+  if (isFinal || !match) return false;
+  if (match.index + match[0].length !== buf.length) return false;
+  const trailingGt = />+$/.exec(match[0]);
+  return Boolean(trailingGt && trailingGt[0].length < 4);
+}
+
+function healUnclosedEscapeSegment(beforeEnd) {
+  const withPlainTail = VCP_TRAILING_PLAIN_FIELDS_AFTER_BARE_END_RE.exec(beforeEnd);
+  if (withPlainTail) {
+    return beforeEnd.slice(0, withPlainTail.index) + '「末ESCAPE」' + withPlainTail[3];
+  }
+  const withBareEnd = VCP_TRAILING_BARE_END_RE.exec(beforeEnd);
+  if (withBareEnd) {
+    return beforeEnd.slice(0, withBareEnd.index) + '「末ESCAPE」' + withBareEnd[3];
+  }
+  return `${beforeEnd}「末ESCAPE」\n`;
+}
+
+function analyzeInlineBackticksInLine(line) {
+  const ranges = [];
+  let unclosedStart = -1;
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] !== '`') {
+      i++;
+      continue;
+    }
+    let run = 1;
+    while (i + run < line.length && line[i + run] === '`') run++;
+    let search = i + run;
+    let foundClose = -1;
+    while (search < line.length) {
+      const nextIdx = line.indexOf('`', search);
+      if (nextIdx === -1) break;
+      let cRun = 1;
+      while (nextIdx + cRun < line.length && line[nextIdx + cRun] === '`') cRun++;
+      if (cRun === run) {
+        foundClose = nextIdx + cRun;
+        break;
+      }
+      search = nextIdx + cRun;
+    }
+    if (foundClose !== -1) {
+      ranges.push({ start: i, end: foundClose });
+      i = foundClose;
+    } else {
+      if (unclosedStart === -1) unclosedStart = i;
+      i += run;
+    }
+  }
+  return { ranges, unclosedStart };
+}
+
+function findInlineBacktickRangesInLine(line) {
+  return analyzeInlineBackticksInLine(line).ranges;
+}
+
+export class VcpTextToolStreamHealer {
+  constructor() {
+    this.mode = 'OUTSIDE'; // 'OUTSIDE' | 'IN_BLOCK' | 'IN_ESCAPE'
+    this.inFence = null;
+    this.thinkDepth = 0;
+    this.atLineStart = true;
+    this.buf = '';
+  }
+
+  hasPending() {
+    return this.buf.length > 0;
+  }
+
+  feed(deltaText) {
+    if (typeof deltaText !== 'string' || deltaText.length === 0) {
+      return { text: deltaText || '', healedCount: 0 };
+    }
+    this.buf += deltaText;
+    return this._drain(false);
+  }
+
+  flush() {
+    if (this.buf.length === 0) {
+      return { text: '', healedCount: 0 };
+    }
+    return this._drain(true);
+  }
+
+  _emitChunk(outArr, str) {
+    if (!str) return;
+    outArr.push(str);
+    this.atLineStart = str.endsWith('\n');
+  }
+
+  _scanPlainOutsideSegment(seg, isCompleteLine, isFinal, outArr) {
+    const { ranges: inlineRanges, unclosedStart } = analyzeInlineBackticksInLine(seg);
+    const hasPendingBacktick =
+      !isCompleteLine && !isFinal && unclosedStart !== -1 && seg.length - unclosedStart <= 256;
+    const effectiveLimit = hasPendingBacktick ? unclosedStart : seg.length;
+    const activeSeg = seg.slice(0, effectiveLimit);
+    const heldBacktickSuffix = seg.slice(effectiveLimit);
+    const inInline = (idx) => inlineRanges.some((r) => idx >= r.start && idx < r.end);
+
+    let cursor = 0;
+    while (cursor < activeSeg.length) {
+      const slice = activeSeg.slice(cursor);
+      const thinkMatch = VCP_THINK_TAG_RE.exec(slice);
+      const toolMatch = this.thinkDepth === 0 ? VCP_TOOL_OPEN_RE.exec(slice) : null;
+
+      let chosen = null;
+      let chosenKind = '';
+      if (thinkMatch && !inInline(cursor + thinkMatch.index)) {
+        chosen = thinkMatch;
+        chosenKind = 'think';
+      }
+      if (
+        toolMatch &&
+        !inInline(cursor + toolMatch.index) &&
+        (!chosen || toolMatch.index < chosen.index)
+      ) {
+        chosen = toolMatch;
+        chosenKind = 'tool';
+      }
+
+      if (!chosen) {
+        if (isCompleteLine || isFinal || hasPendingBacktick) {
+          this._emitChunk(outArr, slice);
+          return heldBacktickSuffix;
+        }
+        const hold = computePartialSuffixHoldback(slice, VCP_PARTIAL_OUTSIDE_TAIL_RE, 32);
+        const safeLen = slice.length - hold;
+        if (safeLen > 0) {
+          this._emitChunk(outArr, slice.slice(0, safeLen));
+        }
+        return slice.slice(safeLen);
+      }
+
+      if (chosenKind === 'tool') {
+        const absEnd = cursor + chosen.index + chosen[0].length;
+        if (!isCompleteLine && !isFinal && !hasPendingBacktick && absEnd === activeSeg.length) {
+          const trailingGt = />+$/.exec(chosen[0]);
+          if (trailingGt && trailingGt[0].length < 4) {
+            const prefixLen = cursor + chosen.index;
+            if (prefixLen > 0) this._emitChunk(outArr, activeSeg.slice(0, prefixLen));
+            return activeSeg.slice(prefixLen) + heldBacktickSuffix;
+          }
+        }
+        this._emitChunk(outArr, slice.slice(0, chosen.index + chosen[0].length));
+        this.mode = 'IN_BLOCK';
+        return activeSeg.slice(absEnd) + heldBacktickSuffix;
+      }
+
+      const isClose = chosen[1] === '/';
+      this.thinkDepth = isClose ? Math.max(0, this.thinkDepth - 1) : this.thinkDepth + 1;
+      const stepEnd = chosen.index + chosen[0].length;
+      this._emitChunk(outArr, slice.slice(0, stepEnd));
+      cursor += stepEnd;
+    }
+    return heldBacktickSuffix;
+  }
+
+  _drain(isFinal) {
+    const outArr = [];
+    let healedCount = 0;
+
+    while (this.buf.length > 0) {
+      if (this.mode === 'OUTSIDE') {
+        const nlIdx = this.buf.indexOf('\n');
+
+        if (this.inFence) {
+          if (nlIdx !== -1) {
+            const line = this.buf.slice(0, nlIdx + 1);
+            this.buf = this.buf.slice(nlIdx + 1);
+            if (this.atLineStart && isMarkdownFenceCloseLine(line, this.inFence)) {
+              this.inFence = null;
+            }
+            this._emitChunk(outArr, line);
+            continue;
+          }
+          if (isFinal) {
+            if (this.atLineStart && isMarkdownFenceCloseLine(this.buf, this.inFence)) {
+              this.inFence = null;
+            }
+            this._emitChunk(outArr, this.buf);
+            this.buf = '';
+            break;
+          }
+          if (this.atLineStart) {
+            const fc = this.inFence.char === '`' ? '`' : '~';
+            const maybeCloseRe = new RegExp(`^[ \\t]{0,3}(?:${fc}*|${fc}+[ \\t]*\\r?)$`);
+            if (maybeCloseRe.test(this.buf) && this.buf.length <= 64) {
+              break;
+            }
+          }
+          this._emitChunk(outArr, this.buf);
+          this.buf = '';
+          break;
+        }
+
+        if (nlIdx !== -1) {
+          const line = this.buf.slice(0, nlIdx + 1);
+          const restAfterLine = this.buf.slice(nlIdx + 1);
+          if (this.atLineStart && this.thinkDepth === 0) {
+            const openedFence = parseMarkdownFenceOpenLine(line);
+            if (openedFence) {
+              this.inFence = openedFence;
+              this._emitChunk(outArr, line);
+              this.buf = restAfterLine;
+              continue;
+            }
+          }
+          const leftoverInLine = this._scanPlainOutsideSegment(line, true, isFinal, outArr);
+          this.buf = leftoverInLine + restAfterLine;
+          continue;
+        }
+
+        if (!isFinal && this.atLineStart && this.thinkDepth === 0) {
+          if (
+            /^[ \t]{0,3}(?:`{1,2}|~{1,2}|`{3,}[^`\r\n]*|~{3,}[^\r\n]*)$/.test(this.buf) &&
+            this.buf.length <= 80
+          ) {
+            break;
+          }
+        }
+        const prevLen = this.buf.length;
+        const rem = this._scanPlainOutsideSegment(this.buf, false, isFinal, outArr);
+        this.buf = rem;
+        if (this.mode === 'OUTSIDE' && (this.buf.length === prevLen || !isFinal)) {
+          break;
+        }
+        continue;
+      }
+
+      if (this.mode === 'IN_BLOCK') {
+        const escOpenMatch = VCP_ESC_OPEN_RE.exec(this.buf);
+        const blockCloseMatch = VCP_TOOL_CLOSE_RE.exec(this.buf);
+
+        if (escOpenMatch && (!blockCloseMatch || escOpenMatch.index < blockCloseMatch.index)) {
+          const cut = escOpenMatch.index + escOpenMatch[0].length;
+          this._emitChunk(outArr, this.buf.slice(0, cut));
+          this.buf = this.buf.slice(cut);
+          this.mode = 'IN_ESCAPE';
+          continue;
+        }
+
+        if (blockCloseMatch) {
+          if (isGreedyAngleBoundaryAtEnd(this.buf, blockCloseMatch, isFinal)) {
+            const prefixLen = blockCloseMatch.index;
+            if (prefixLen > 0) {
+              this._emitChunk(outArr, this.buf.slice(0, prefixLen));
+              this.buf = this.buf.slice(prefixLen);
+            }
+            break;
+          }
+          const cut = blockCloseMatch.index + blockCloseMatch[0].length;
+          this._emitChunk(outArr, this.buf.slice(0, cut));
+          this.buf = this.buf.slice(cut);
+          this.mode = 'OUTSIDE';
+          continue;
+        }
+
+        if (isFinal) {
+          this._emitChunk(outArr, this.buf);
+          this.buf = '';
+          break;
+        }
+
+        const hold = computePartialSuffixHoldback(this.buf, VCP_PARTIAL_INBLOCK_TAIL_RE, 32);
+        const safeLen = this.buf.length - hold;
+        if (safeLen > 0) {
+          this._emitChunk(outArr, this.buf.slice(0, safeLen));
+          this.buf = this.buf.slice(safeLen);
+        }
+        break;
+      }
+
+      if (this.mode === 'IN_ESCAPE') {
+        const escCloseMatch = VCP_ESC_CLOSE_RE.exec(this.buf);
+        const blockCloseMatch = VCP_TOOL_CLOSE_RE.exec(this.buf);
+
+        if (escCloseMatch && (!blockCloseMatch || escCloseMatch.index < blockCloseMatch.index)) {
+          const cut = escCloseMatch.index + escCloseMatch[0].length;
+          this._emitChunk(outArr, this.buf.slice(0, cut));
+          this.buf = this.buf.slice(cut);
+          this.mode = 'IN_BLOCK';
+          continue;
+        }
+
+        if (blockCloseMatch) {
+          if (isGreedyAngleBoundaryAtEnd(this.buf, blockCloseMatch, isFinal)) {
+            break;
+          }
+          const beforeEnd = this.buf.slice(0, blockCloseMatch.index);
+          const endToken = blockCloseMatch[0];
+          const healedBefore = healUnclosedEscapeSegment(beforeEnd);
+          healedCount++;
+          this._emitChunk(outArr, healedBefore + endToken);
+          this.buf = this.buf.slice(blockCloseMatch.index + endToken.length);
+          this.mode = 'OUTSIDE';
+          continue;
+        }
+
+        if (isFinal) {
+          this._emitChunk(outArr, this.buf);
+          this.buf = '';
+          break;
+        }
+
+        const SLIDING_TAIL_WINDOW = 512;
+        if (this.buf.length > SLIDING_TAIL_WINDOW) {
+          const hold = Math.max(
+            SLIDING_TAIL_WINDOW,
+            computePartialSuffixHoldback(this.buf, VCP_PARTIAL_INESCAPE_TAIL_RE, 32)
+          );
+          const safeLen = this.buf.length - hold;
+          if (safeLen > 0) {
+            this._emitChunk(outArr, this.buf.slice(0, safeLen));
+            this.buf = this.buf.slice(safeLen);
+          }
+        }
+        break;
+      }
+    }
+
+    return { text: outArr.join(''), healedCount };
+  }
+}
+
+export function healVcpTextToolEscapes(text) {
+  if (typeof text !== 'string' || !text) {
+    return { healedText: text, healedCount: 0 };
+  }
+  if (!/[「{]始ESCAPE[」}]/i.test(text)) {
+    return { healedText: text, healedCount: 0 };
+  }
+  const healer = new VcpTextToolStreamHealer();
+  const s1 = healer.feed(text);
+  const s2 = healer.flush();
+  return {
+    healedText: s1.text + s2.text,
+    healedCount: s1.healedCount + s2.healedCount,
+  };
+}
+
+export function stripProtectedRegionsForToolScan(rawText) {
+  if (typeof rawText !== 'string' || !rawText) return '';
+  let cleaned = rawText
+    .replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '')
+    .replace(/<thought>[\s\S]*?(?:<\/thought>|$)/gi, '')
+    .replace(/<pre\b[^>]*>[\s\S]*?<\/pre>/gi, '')
+    .replace(/<code\b[^>]*>[\s\S]*?<\/code>/gi, '');
+  const lines = cleaned.split('\n');
+  const keptLines = [];
+  let activeFence = null;
+  for (const rawLine of lines) {
+    const lineWithNl = `${rawLine}\n`;
+    if (activeFence) {
+      if (isMarkdownFenceCloseLine(lineWithNl, activeFence)) {
+        activeFence = null;
+      }
+      continue;
+    }
+    const opened = parseMarkdownFenceOpenLine(lineWithNl);
+    if (opened) {
+      activeFence = opened;
+      continue;
+    }
+    const inlineRanges = findInlineBacktickRangesInLine(rawLine);
+    if (inlineRanges.length === 0) {
+      keptLines.push(rawLine);
+    } else {
+      let pos = 0;
+      let rebuilt = '';
+      for (const r of inlineRanges) {
+        rebuilt += rawLine.slice(pos, r.start);
+        pos = r.end;
+      }
+      rebuilt += rawLine.slice(pos);
+      keptLines.push(rebuilt);
+    }
+  }
+  return keptLines.join('\n');
+}
+
 export function prependTextToUserMessage(msg, prefixText) {
   if (!msg || !prefixText) return msg;
   if (typeof msg.content === 'string') {
@@ -203,7 +670,13 @@ export function prependTextToUserMessage(msg, prefixText) {
     return msg;
   }
   if (Array.isArray(msg.content)) {
-    msg.content = [{ type: 'text', text: prefixText }, ...structuredClone(msg.content)];
+    const cloned = structuredClone(msg.content);
+    if (cloned.length > 0 && cloned[0] && cloned[0].type === 'text' && typeof cloned[0].text === 'string') {
+      cloned[0].text = cloned[0].text ? `${prefixText}\n\n${cloned[0].text}` : prefixText;
+      msg.content = cloned;
+    } else {
+      msg.content = [{ type: 'text', text: `${prefixText}\n\n` }, ...cloned];
+    }
     return msg;
   }
   if (msg.content == null) {
@@ -219,13 +692,106 @@ export function prependTextToUserMessage(msg, prefixText) {
   return msg;
 }
 
+export function isDshCompactionEnginePrompt(msg) {
+  if (!msg || msg.role !== 'user') return false;
+  const t = extractTextFromContent(msg.content).trimStart();
+  return t.startsWith('You are now acting as a compaction engine for this AI coding assistant.');
+}
+
+export function isVcpBackendCompactionPrompt(sysText) {
+  if (typeof sysText !== 'string' || !sysText) return false;
+  return (
+    sysText.includes('[[VCPToolUse=Forbidden]]') &&
+    sysText.includes('【不可覆盖的宿主安全铁律】')
+  );
+}
+
+export function isDshRetiredPlaceholder(msg) {
+  if (!msg || msg.role !== 'user') return false;
+  const srcKind = msg?.source?.kind;
+  if (
+    srcKind === 'forge-context-retired' ||
+    srcKind === 'forge-task-context-retired' ||
+    srcKind === 'memo-recall-retired' ||
+    srcKind === 'dsh-rewind'
+  ) {
+    return true;
+  }
+  const t = extractTextFromContent(msg.content).trim();
+  return (
+    t === '此处的旧工程接力状态已失效。' ||
+    t === '上下文计量提示已更新。' ||
+    t.startsWith('上下文整理已确认；operationId：')
+  );
+}
+
+export function isDshDerivedStateMessage(msg) {
+  if (!msg || msg.role !== 'user') return false;
+  if (isDshRetiredPlaceholder(msg)) return true;
+  const srcKind = msg?.source?.kind;
+  if (typeof srcKind === 'string' && srcKind !== 'user' && srcKind !== 'compact-checkpoint') {
+    return true;
+  }
+  const t = extractTextFromContent(msg.content).trim();
+  if (!t) return false;
+  return (
+    /^Time sampled while preparing turn \d+, step \d+:/m.test(t) ||
+    t.startsWith('先处理本次用户要求；以下状态不自动恢复施工或授予续跑权限。') ||
+    t === '当前没有绑定的工程；此前工程接力状态不再适用。'
+  );
+}
+
+export function stripUpstreamSignatureComments(text) {
+  if (typeof text !== 'string' || !text) return text;
+  return text.replace(STREAM_SIG_COMMENT_REGEX, '');
+}
+
+export function isRejectedFinishReason(reason) {
+  if (!reason || typeof reason !== 'string') return false;
+  return REJECTED_FINISH_REASONS.has(reason.trim().toLowerCase());
+}
+
+export function stripLegacyFakeToolLines(rawText) {
+  if (!rawText) return '';
+  return String(rawText).replace(LEGACY_HISTORICAL_TOOL_CALL_LINE_REGEX, '').trim();
+}
+
+export function stripErrorAndAbortedBanners(rawText) {
+  if (!rawText) return '';
+  return String(rawText)
+    .replace(GEMINI_FILTER_BLOCK_REGEX, '')
+    .replace(ABORTED_STREAM_WARNING_REGEX, '')
+    .replace(INLINE_ABORTED_STREAM_REGEX, '')
+    .replace(UPSTREAM_ERROR_LINE_REGEX, '')
+    .replace(LEGACY_HISTORICAL_TOOL_CALL_LINE_REGEX, '');
+}
+
+export function isArchivedToolExecutionUser(msg) {
+  if (!msg || msg.role !== 'user') return false;
+  const t = extractTextFromContent(msg.content).trim();
+  return t.startsWith(ARCHIVED_TOOL_LOG_OPEN_TAG) && t.endsWith(ARCHIVED_TOOL_LOG_CLOSE_TAG);
+}
+
+export function stripForeignStreamAnnotations(rawText) {
+  if (!rawText) return '';
+  return stripErrorAndAbortedBanners(rawText)
+    .replace(STREAM_SIG_COMMENT_REGEX, '')
+    .replace(FLOWLOCK_BLOCK_STRIP_REGEX, '')
+    .replace(FLOWLOCK_TAG_STRIP_REGEX, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 export function isContextCheckpointMessage(msg) {
   if (!msg || msg.role !== 'user') return false;
+  if (msg?.source?.kind === 'compact-checkpoint') return true;
   const t = extractTextFromContent(msg.content).trimStart();
   return (
     t.startsWith('[系统提示:][VCHAT上下文智能压缩块]') ||
     t.startsWith('[VCHAT上下文智能压缩块]') ||
-    (t.includes('<context_checkpoint>') && t.includes('</context_checkpoint>'))
+    (t.includes('<context_checkpoint>') && t.includes('</context_checkpoint>')) ||
+    (t.includes('<compacted-summary>') && t.includes('</compacted-summary>')) ||
+    t.startsWith('【DSH forge-context 结构化摘要')
   );
 }
 
@@ -236,12 +802,30 @@ export function isTransientOneRingNotice(msg) {
   return /^(?:\[系统提示:\]\s*)?\[OneRing通知:上一条消息由[^\]]+\]$/.test(t);
 }
 
+export function isEphemeralReminderMessage(msg) {
+  if (!msg || msg.role !== 'user') return false;
+  if (isContextCheckpointMessage(msg)) return false;
+  if (Array.isArray(msg.content) && msg.content.some((p) => p && p.type !== 'text')) return false;
+  const t = extractTextFromContent(msg.content).trim();
+  if (!t) return false;
+  if (t.includes('[本信息由VCPChat客户端注入]') && t.includes('[临时注入结束]')) {
+    return false;
+  }
+  const hasReminderWrapper =
+    /<system-reminder>[\s\S]*?<\/system-reminder>/i.test(t) ||
+    (/\[系统通知[:：]?\]/.test(t) && t.includes('[系统通知结束]'));
+  if (!hasReminderWrapper) return false;
+  return stripEphemeralUserDecorations(t).length === 0;
+}
+
 export function isTransientClientInjectedMessage(msg) {
   if (!msg || msg.role !== 'user') return false;
   if (isContextCheckpointMessage(msg)) return false;
   if (Array.isArray(msg.content) && msg.content.some((p) => p && p.type !== 'text')) return false;
   const t = extractTextFromContent(msg.content).trim();
-  if (!t.includes('[本信息由VCPChat客户端注入]') || !t.includes('[临时注入结束]')) return false;
+  const hasClientInjectBlock =
+    t.includes('[本信息由VCPChat客户端注入]') && t.includes('[临时注入结束]');
+  if (!hasClientInjectBlock) return false;
   return stripEphemeralUserDecorations(t).length === 0;
 }
 
@@ -269,6 +853,7 @@ export function isEphemeralContinuationPrompt(msg) {
   if (isContextCheckpointMessage(msg)) return false;
   if (isTransientOneRingNotice(msg)) return false;
   if (isTransientTrayMessage(msg)) return false;
+  if (isEphemeralReminderMessage(msg)) return false;
   if (isBackendTextToolPayloadUser(msg)) return false;
   if (isFrontendToolSummaryUser(msg)) return false;
   if (isNativeToolMediaAttachmentUser(msg)) return false;
@@ -332,7 +917,7 @@ const ONERING_CONV_START_TAIL_REGEX = /\[OneRing通知:[^\]]*；这是一个新�
 export function hasOneRingConversationStartTag(msg) {
   if (!msg || msg.role !== 'user') return false;
   if (isContextCheckpointMessage(msg)) return false;
-  if (isTransientOneRingNotice(msg) || isTransientTrayMessage(msg)) return false;
+  if (isTransientOneRingNotice(msg) || isTransientTrayMessage(msg) || isEphemeralReminderMessage(msg)) return false;
   if (isBackendTextToolPayloadUser(msg) || isFrontendToolSummaryUser(msg)) return false;
   if (isNativeToolMediaAttachmentUser(msg)) return false;
   const raw = extractTextFromContent(msg.content);
@@ -362,41 +947,415 @@ export function findLastContextCheckpointIndex(messages) {
   return -1;
 }
 
-export function extractCompactionEpochFp(messages) {
-  const idx = findLastContextCheckpointIndex(messages);
-  if (idx === -1) return null;
-  return computeAnchorFingerprint(messages[idx]);
-}
-
-export function findOneRingPrependBoundary(messages) {
+export function findOneRingPrependBoundary(messages, committedPostCheckpointAnchorFps = null) {
   const convStartIdx = findLastConversationStartIndex(messages);
-  if (convStartIdx <= 0) return -1;
   const lastCheckpointIdx = findLastContextCheckpointIndex(messages);
-  if (lastCheckpointIdx !== -1 && convStartIdx > lastCheckpointIdx) {
-    // Post-compaction turns after <context_checkpoint> belong to the active topic;
-    // cross-topic OneRing prepends can only exist strictly before the checkpoint.
-    return lastCheckpointIdx;
+  if (lastCheckpointIdx !== -1) {
+    if (convStartIdx <= lastCheckpointIdx) {
+      return lastCheckpointIdx > 0 ? lastCheckpointIdx : -1;
+    }
+    // Note: OneRing.js inserts DB-prepended messages BEFORE firstAnchoredPost (U_first_after_checkpoint),
+    // which places DB prepends BETWEEN <context_checkpoint> and convStartIdx!
+    // However, if a post-checkpoint turn was ALREADY committed on this topic's tape and a later turn
+    // after a long idle gap received a new conversation-start tag, protect committed post-checkpoint turns.
+    if (committedPostCheckpointAnchorFps && committedPostCheckpointAnchorFps.size > 0) {
+      for (let i = lastCheckpointIdx + 1; i < convStartIdx; i++) {
+        const m = messages[i];
+        if (m && m.role === 'user' && !isContextCheckpointMessage(m)) {
+          if (committedPostCheckpointAnchorFps.has(computeAnchorFingerprint(m))) {
+            return i;
+          }
+        }
+      }
+    }
+    return convStartIdx;
   }
-  return convStartIdx;
+  return convStartIdx > 0 ? convStartIdx : -1;
 }
 
-function extractNovelTrayDelta(trayText, seenBlockHashes) {
-  if (!trayText) return '';
-  const paragraphs = trayText.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
-  const novel = [];
-  for (const p of paragraphs) {
-    if (p === '[系统提示:]') continue;
-    if (/^今天是\d{4}\/\d{1,2}\/\d{1,2}/.test(p)) {
-      novel.push(p);
+const VCP_RAG_BLOCK_RE =
+  /(?:^|\n)([^\n]*?)<!--\s*VCP_RAG_BLOCK_START(?:\s+([\s\S]*?))?\s*-->([\s\S]*?)<!--\s*VCP_RAG_BLOCK_END\s*-->[。.	 ]*/g;
+const VCP_TDB_BLOCK_RE =
+  /(?:^|\n)([^\n]*?)\[---\s*TDB\s*冷知识库检索(?:\s*\(([^)]+)\))?\s*---\]([\s\S]*?)\[---\s*知识库检索结束\s*---\]/g;
+const TRAY_NOT_FOUND_ECHO_RE =
+  /(?:^|\n)[^\n]*?关于\s*["“][\s\S]*?["”]\s*[，,]\s*未找到相关(?:知识片段|记忆|记录)[。.]?[ \t]*(?=\n|$)/g;
+const TRAY_GREEDY_WHOLE_NOT_FOUND_RE =
+  /^\s*(?:[^\n]*?关于\s*["“][\s\S]*["”]\s*[，,]\s*)?未找到相关(?:知识片段|记忆|记录)[。.]?\s*$/;
+const TRAY_PURE_NOT_FOUND_RE =
+  /^(?:关于[\s\S]*?)?未找到相关(?:知识片段|记忆|记录)[。.]?$/;
+const TRAY_BOILERPLATE_LINE_RE =
+  /^(?:\[检索引擎:[^\]]*\](?:\\n)?|\[---\s*[\s\S]*?(?:检索结果|相关记忆片段)\s*---\]|\[---\s*(?:检索结束|知识库检索结束|记忆片段结束)\s*---\]|\[(?:未激活特定语义组|已激活语义组[^\]]*)\]|\[合并查询的时间范围:[^\]]*\]|\[统计:\s*共找到[^\]]*\]|\[(?:检索到|找到)\s*\d+\s*条相关(?:记忆|知识片段)[^\]]*\]|\[知识库范围:[^\]]*\]|【(?:语义相关记忆|时间范围记忆|核心记忆|时间范围)】)\s*$/;
+const TRAY_ORPHAN_HEADER_RE =
+  /^(?:这是VCP开发说明书|可选音乐列表|动态文件与系统工具箱|这里是\[[^\]]+\]日记本|——————[^\n]*——————)\s*[:：]?\s*$/;
+const TRAY_SECTION_BOUNDARY_RE =
+  /^(?:——————|当前天气[:：]|近期日程[:：]|论坛帖子列表|动态文件与系统工具箱[:：]|可选音乐列表[:：]|这是VCP开发说明书[:：]|\*\(提示：当前上下文中还隐藏收纳了另外|\$\$势陷\[|#{1,3}\s+\S)/;
+
+function splitTrayIntoAtomicUnits(text) {
+  const units = [];
+  const lines = text.split('\n');
+  let buf = [];
+  let inFence = null;
+  let inReminderEnvelope = false;
+  const flush = () => {
+    if (buf.length > 0) {
+      const joined = buf.join('\n').trim();
+      if (joined) units.push(joined);
+      buf = [];
+    }
+  };
+  for (const line of lines) {
+    if (inFence) {
+      buf.push(line);
+      if (isMarkdownFenceCloseLine(line, inFence)) {
+        inFence = null;
+      }
       continue;
     }
-    const h = sha16(p);
-    if (!seenBlockHashes.has(h)) {
-      seenBlockHashes.add(h);
-      novel.push(p);
+    if (inReminderEnvelope) {
+      buf.push(line);
+      if (/<\/system-reminder>/i.test(line)) {
+        inReminderEnvelope = false;
+      }
+      continue;
+    }
+    const fence = parseMarkdownFenceOpenLine(line);
+    if (fence) {
+      buf.push(line);
+      inFence = fence;
+      continue;
+    }
+    const trimmed = line.trim();
+    if (/^<system-reminder>\s*$/i.test(trimmed) || (/^<system-reminder>/i.test(trimmed) && !/<\/system-reminder>/i.test(trimmed))) {
+      if (buf.length > 0) flush();
+      buf.push(line);
+      inReminderEnvelope = true;
+      continue;
+    }
+    if (!trimmed) {
+      flush();
+      continue;
+    }
+    if (TRAY_SECTION_BOUNDARY_RE.test(trimmed) && buf.length > 0) {
+      flush();
+    }
+    buf.push(line);
+  }
+  flush();
+  return units;
+}
+
+function splitEntriesByTrailingFilePath(cleaned) {
+  const entries = [];
+  const lines = cleaned.split('\n');
+  let buf = [];
+  let inFence = null;
+  for (const line of lines) {
+    if (inFence) {
+      buf.push(line);
+      if (isMarkdownFenceCloseLine(line, inFence)) {
+        inFence = null;
+      }
+      continue;
+    }
+    const fence = parseMarkdownFenceOpenLine(line);
+    if (fence) {
+      buf.push(line);
+      inFence = fence;
+      continue;
+    }
+    buf.push(line);
+    if (/^\s*\[路径[:：]\s*file:\/\/\/[^\]]+\][ \t]*$/.test(line)) {
+      const joined = buf.join('\n').trim();
+      if (joined) entries.push(joined);
+      buf = [];
     }
   }
-  return novel.length > 0 ? `[动态环境增量同步]\n${novel.join('\n\n')}` : '';
+  const tail = buf.join('\n').trim();
+  if (tail) entries.push(tail);
+  return entries;
+}
+
+function extractDiaryWakeupHint(entry) {
+  const tagMatch = entry.match(/(?:^|\n)[ \t]*Tag[:：][ \t]*([^\n]+)/i);
+  if (!tagMatch) return '';
+  const tags = tagMatch[1]
+    .split(/[,，]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 3)
+    .join(', ');
+  if (!tags) return '';
+  const dateMatch = entry.match(/^\*\s*(\[\d{4}-\d{2}-\d{2}\])/);
+  const dateStr = dateMatch ? `${dateMatch[1]} ` : '';
+  let title = '';
+  const pathMatch = entry.match(/\[路径[:：]\s*file:\/\/\/([^\]\n]+)\]/);
+  if (pathMatch) {
+    const base = pathMatch[1].split('/').pop().replace(/\.[^.]+$/, '');
+    const descPart = base.replace(/^\d{4}-\d{2}-\d{2}(?:-\d{2}_\d{2}_\d{2})?[-_]?/, '').trim();
+    if (descPart && !/^diary-\d+$/i.test(descPart)) {
+      title = descPart.slice(0, 24);
+    }
+  }
+  if (!title) {
+    const bodyLine = entry
+      .replace(/^\*\s*\[\d{4}-\d{2}-\d{2}\][^\n]*\n?/, '')
+      .split('\n')
+      .map((l) => l.replace(/^\[?\d{2}:\d{2}(?::\d{2})?\]?\s*/, '').trim())
+      .find((l) => l && !/^Tag[:：]/i.test(l) && !/^\[路径[:：]/.test(l));
+    if (bodyLine) title = bodyLine.slice(0, 22);
+  }
+  return `${dateStr}${title ? `${title} ` : ''}(Tag: ${tags})`.trim();
+}
+
+function dedupStructuredMemoryBlock(label, rawBody, seenBlockHashes, metrics, recallState = null) {
+  const body = String(rawBody || '').trim();
+  if (!body) return '';
+
+  const nonBoilerplateRaw = body
+    .split('\n')
+    .filter((line) => !TRAY_BOILERPLATE_LINE_RE.test(line.trim()))
+    .join('\n')
+    .trim();
+  if (!nonBoilerplateRaw) return '';
+
+  // Greedy whole-block check first: even if an echoed 3000-word AI reply inside MusicDiary
+  // contains inner quotes or mentions "未找到相关知识片段", drop the entire empty cold-KB echo!
+  const hasRealHitMarker =
+    /(?:^|\n)(?:\*\s*\[\d{4}-\d{2}-\d{2}\]|---\s*\(来源[:：]|\s*\[路径[:：]\s*file:\/\/\/)/.test(
+      nonBoilerplateRaw
+    );
+  if (!hasRealHitMarker && TRAY_GREEDY_WHOLE_NOT_FOUND_RE.test(nonBoilerplateRaw)) {
+    if (metrics) metrics.notFoundEchoesFiltered++;
+    return '';
+  }
+
+  const strippedNotFound = nonBoilerplateRaw.replace(TRAY_NOT_FOUND_ECHO_RE, '').trim();
+  const meaningfulLines = strippedNotFound
+    .split('\n')
+    .filter((line) => {
+      const t = line.trim();
+      if (!t) return false;
+      if (TRAY_BOILERPLATE_LINE_RE.test(t)) return false;
+      if (TRAY_PURE_NOT_FOUND_RE.test(t)) return false;
+      return true;
+    });
+  if (meaningfulLines.length === 0) {
+    if (body.includes('未找到相关')) {
+      if (metrics) metrics.notFoundEchoesFiltered++;
+    }
+    return '';
+  }
+
+  const cleanedLines = strippedNotFound.split('\n').filter((line) => {
+    const t = line.trim();
+    return !TRAY_BOILERPLATE_LINE_RE.test(t) && !TRAY_PURE_NOT_FOUND_RE.test(t);
+  });
+  const cleaned = cleanedLines.join('\n').trim();
+  if (!cleaned) return '';
+
+  const novelEntries = [];
+  const wakeupLines = [];
+
+  const handleCandidateEntry = (rawEntry, kind) => {
+    const entry = rawEntry.trim();
+    if (!entry || TRAY_BOILERPLATE_LINE_RE.test(entry) || TRAY_PURE_NOT_FOUND_RE.test(entry)) {
+      return;
+    }
+    let key;
+    if (kind === 'kb') {
+      const canonical = entry
+        .replace(/相关性[:：]\s*[^)\n]+/g, '')
+        .replace(/^\s*\[RiverMemo[^\]]*\]\s*$/gm, '')
+        .replace(/[ \t]+/g, ' ')
+        .trim();
+      key = `kb-entry:${sha16(canonical || entry)}`;
+    } else if (kind === 'rag-entry') {
+      const canonical = entry
+        .replace(/^\*\s*\[\d{4}-\d{2}-\d{2}\](?:[ \t]*-[ \t]*[^\n]+|[ \t]+[^\n[]{1,24}(?=\n))?\s*/, '')
+        .replace(/[ \t]+/g, ' ')
+        .trim();
+      key = `rag-entry:${sha16(canonical || entry)}`;
+    } else {
+      key = `rag-p:${sha16(entry)}`;
+    }
+
+    if (seenBlockHashes.has(key)) {
+      if (metrics) metrics.diaryEntriesDeduped++;
+      if (recallState && recallState.seenRagMeta instanceof Map) {
+        const rec = recallState.seenRagMeta.get(key);
+        if (rec && rec.hint && recallState.turnSeq - rec.lastTurn >= DISTANT_WAKEUP_TURN_GAP) {
+          rec.lastTurn = recallState.turnSeq;
+          wakeupLines.push(`- ${rec.hint}`);
+          if (metrics) metrics.distantRecallsWoken = (metrics.distantRecallsWoken || 0) + 1;
+        }
+      }
+      return;
+    }
+
+    seenBlockHashes.add(key);
+    if (recallState && recallState.seenRagMeta instanceof Map) {
+      recallState.seenRagMeta.set(key, {
+        lastTurn: recallState.turnSeq,
+        hint: extractDiaryWakeupHint(entry),
+      });
+    }
+    novelEntries.push(entry);
+  };
+
+  if (/^\s*\[路径[:：]\s*file:\/\/\/[^\]]+\][ \t]*$/m.test(cleaned)) {
+    const entries = splitEntriesByTrailingFilePath(cleaned);
+    for (const e of entries) handleCandidateEntry(e, 'rag-entry');
+  } else if (/(?:^|\n)\*\s*\[\d{4}-\d{2}-\d{2}\]/.test(cleaned)) {
+    const entries = cleaned.split(/(?:^|\n)(?=\*\s*\[\d{4}-\d{2}-\d{2}\])/);
+    for (const e of entries) handleCandidateEntry(e, 'rag-entry');
+  } else if (/(?:^|\n)---\s*\(来源[:：]/.test(cleaned)) {
+    const entries = cleaned.split(/(?:^|\n)(?=---\s*\(来源[:：])/);
+    for (const e of entries) handleCandidateEntry(e, 'kb');
+  } else {
+    const paras = splitTrayIntoAtomicUnits(cleaned);
+    for (const p of paras) handleCandidateEntry(p, 'para');
+  }
+
+  const outSections = [];
+  if (novelEntries.length > 0) {
+    outSections.push(
+      label ? `[新增记忆召回 · ${label}]\n${novelEntries.join('\n')}` : novelEntries.join('\n')
+    );
+  }
+  if (wakeupLines.length > 0) {
+    outSections.push(
+      label
+        ? `[前文已载入记忆唤醒 · ${label}]\n${wakeupLines.join('\n')}`
+        : `[前文已载入记忆唤醒]\n${wakeupLines.join('\n')}`
+    );
+  }
+  return outSections.join('\n\n');
+}
+
+function appendNovelPlainTraySlice(sliceText, seenBlockHashes, novelOut, metrics) {
+  if (!sliceText || !sliceText.trim()) return;
+  let cleaned = sliceText;
+  if (cleaned.includes('未找到相关')) {
+    cleaned = cleaned.replace(TRAY_NOT_FOUND_ECHO_RE, () => {
+      if (metrics) metrics.notFoundEchoesFiltered++;
+      return '\n\n';
+    });
+  }
+  const units = splitTrayIntoAtomicUnits(cleaned);
+  for (const unit of units) {
+    const p = unit.trim();
+    if (!p || p === '[系统提示:]') continue;
+    if (TRAY_ORPHAN_HEADER_RE.test(p)) continue;
+    if (TRAY_PURE_NOT_FOUND_RE.test(p)) {
+      if (metrics) metrics.notFoundEchoesFiltered++;
+      continue;
+    }
+    if (
+      /^今天是\d{4}\/\d{1,2}\/\d{1,2}/.test(p) ||
+      /^<system-reminder>[\s\S]*<\/system-reminder>$/i.test(p) ||
+      (/^\[系统通知[:：]?\]/.test(p) && p.endsWith('[系统通知结束]'))
+    ) {
+      novelOut.push(p);
+      continue;
+    }
+    let hashKey;
+    if (/^当前天气[:：]/.test(p)) {
+      const stableWeather = p
+        .replace(/^(?:获取时间|观测时间)[:：].*$/gm, '')
+        .replace(/\n{2,}/g, '\n')
+        .trim();
+      hashKey = `weather:${sha16(stableWeather)}`;
+    } else if (/^\*\(提示：当前上下文中还隐藏收纳了另外\s*\d+\s*个工具模块分组/.test(p)) {
+      hashKey = 'tray-hidden-tools-hint';
+    } else {
+      hashKey = sha16(p);
+    }
+    if (!seenBlockHashes.has(hashKey)) {
+      seenBlockHashes.add(hashKey);
+      novelOut.push(p);
+    } else if (metrics) {
+      metrics.plainBlocksDeduped++;
+    }
+  }
+}
+
+export function extractNovelTrayDelta(trayText, seenBlockHashes, metrics = null, recallState = null) {
+  if (!trayText) return '';
+  const rawNormalized = String(trayText).replace(/\r\n?/g, '\n');
+  const novel = [];
+
+  const blocks = [];
+  VCP_RAG_BLOCK_RE.lastIndex = 0;
+  for (const m of rawNormalized.matchAll(VCP_RAG_BLOCK_RE)) {
+    const rawPrefix = m[1] || '';
+    const leadingNewlineLen = m[0].startsWith('\n') ? 1 : 0;
+    const prefixTrimmed = rawPrefix.replace(/^\[系统提示:\]\s*/, '').replace(/[:：]\s*$/, '').trim();
+    let label = '';
+    const metaRaw = (m[2] || '').trim();
+    if (metaRaw) {
+      try {
+        const meta = JSON.parse(metaRaw);
+        if (typeof meta?.dbName === 'string' && meta.dbName.trim()) {
+          label = meta.dbName.trim();
+        }
+      } catch {
+        // fallback to prefix label
+      }
+    }
+    if (!label && prefixTrimmed) {
+      label = prefixTrimmed;
+    }
+    blocks.push({
+      start: m.index + leadingNewlineLen,
+      end: m.index + m[0].length,
+      label,
+      body: m[3] || '',
+    });
+  }
+
+  VCP_TDB_BLOCK_RE.lastIndex = 0;
+  for (const m of rawNormalized.matchAll(VCP_TDB_BLOCK_RE)) {
+    const leadingNewlineLen = m[0].startsWith('\n') ? 1 : 0;
+    const start = m.index + leadingNewlineLen;
+    const end = m.index + m[0].length;
+    if (blocks.some((b) => start >= b.start && end <= b.end)) continue;
+    const prefixTrimmed = (m[1] || '').replace(/^\[系统提示:\]\s*/, '').replace(/[:：]\s*$/, '').trim();
+    const label = (m[2] || prefixTrimmed || 'TDB冷知识库').trim();
+    blocks.push({
+      start,
+      end,
+      label,
+      body: m[3] || '',
+    });
+  }
+
+  blocks.sort((a, b) => a.start - b.start);
+
+  let cursor = 0;
+  for (const blk of blocks) {
+    if (blk.start < cursor) continue;
+    if (blk.start > cursor) {
+      appendNovelPlainTraySlice(rawNormalized.slice(cursor, blk.start), seenBlockHashes, novel, metrics);
+    }
+    const deduped = dedupStructuredMemoryBlock(
+      blk.label,
+      blk.body,
+      seenBlockHashes,
+      metrics,
+      recallState
+    );
+    if (deduped) novel.push(deduped);
+    cursor = blk.end;
+  }
+  if (cursor < rawNormalized.length) {
+    appendNovelPlainTraySlice(rawNormalized.slice(cursor), seenBlockHashes, novel, metrics);
+  }
+
+  const out = novel.length > 0 ? `[动态环境增量同步]\n${novel.join('\n\n')}` : '';
+  if (metrics) {
+    metrics.charsSaved += Math.max(0, rawNormalized.length - out.length);
+  }
+  return out;
 }
 
 function computeSystemDiff(frozenSys, currentSys, seenSysHashes) {
@@ -415,150 +1374,32 @@ function computeSystemDiff(frozenSys, currentSys, seenSysHashes) {
   return added.length > 0 ? `[动态系统工具箱扩展]\n${added.join('\n')}` : '';
 }
 
-export function isRejectedFinishReason(reason) {
-  if (!reason || typeof reason !== 'string') return false;
-  return REJECTED_FINISH_REASONS.has(reason.trim().toLowerCase());
-}
-
-export function isErrorLikeText(text) {
-  if (typeof text !== 'string' || !text) return false;
-  return (
-    text.includes('[UPSTREAM_ERROR]') ||
-    text.includes('chatcmpl-VCP-upstream-error-') ||
-    text.includes("This request was blocked by Gemini's filters.") ||
-    text.includes('**流式响应中断**:')
-  );
-}
-
-export function stripErrorAndAbortedBanners(rawText) {
-  if (!rawText) return '';
-  return String(rawText)
-    .replace(GEMINI_FILTER_BLOCK_REGEX, '')
-    .replace(ABORTED_STREAM_WARNING_REGEX, '')
-    .replace(INLINE_ABORTED_STREAM_REGEX, '')
-    .replace(UPSTREAM_ERROR_LINE_REGEX, '');
-}
-
-export function stripForeignStreamAnnotations(rawText) {
-  if (!rawText) return '';
-  return stripErrorAndAbortedBanners(rawText)
-    .replace(STREAM_SIG_COMMENT_REGEX, '')
-    .replace(FLOWLOCK_BLOCK_STRIP_REGEX, '')
-    .replace(FLOWLOCK_TAG_STRIP_REGEX, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-}
-
-export function isAbortedOrErrorAssistantMessage(msg) {
-  if (!msg || msg.role !== 'assistant') return false;
-  if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) return false;
-  const raw = extractTextFromContent(msg.content);
-  return Boolean(raw && isErrorLikeText(raw));
-}
-
-export function isPureErrorAssistantMessage(msg) {
-  if (!isAbortedOrErrorAssistantMessage(msg)) return false;
-  return stripForeignStreamAnnotations(extractTextFromContent(msg.content)).length === 0;
-}
-
-export function formatMessageForTranscript(msg) {
-  if (!msg || msg.role === 'system' || msg.role === 'developer') return '';
-  if (isTransientTrayMessage(msg) || isTransientOneRingNotice(msg)) return '';
-
-  if (msg.role === 'assistant') {
-    const cleanText = stripForeignStreamAnnotations(extractTextFromContent(msg.content));
-    const tcSummaries = [];
-    if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
-      for (const tc of msg.tool_calls) {
-        if (!tc) continue;
-        const fnName = tc?.function?.name || 'tool';
-        let fnArgs = typeof tc?.function?.arguments === 'string' ? tc.function.arguments : JSON.stringify(tc?.function?.arguments ?? {});
-        if (fnArgs.length > 4000) fnArgs = fnArgs.slice(0, 4000) + '...(truncated)';
-        tcSummaries.push('[ToolCall ' + fnName + '(' + fnArgs + ')]');
-      }
-    }
-    const parts = [cleanText, ...tcSummaries].filter(Boolean);
-    if (parts.length === 0) return '';
-    return '[ASSISTANT]: ' + parts.join('\n');
-  }
-
-  if (msg.role === 'tool') {
-    let cleanText = stripForeignStreamAnnotations(extractTextFromContent(msg.content));
-    if (!cleanText) return '';
-    if (cleanText.length > 8000) cleanText = cleanText.slice(0, 8000) + '...(truncated)';
-    const callTag = msg.tool_call_id ? ' (' + msg.tool_call_id + ')' : '';
-    return '[TOOL_RESULT' + callTag + ']: ' + cleanText;
-  }
-
-  if (isBackendTextToolPayloadUser(msg) || isFrontendToolSummaryUser(msg)) {
-    let cleanText = stripForeignStreamAnnotations(extractTextFromContent(msg.content));
-    if (!cleanText) return '';
-    if (cleanText.length > 8000) cleanText = cleanText.slice(0, 8000) + '...(truncated)';
-    return '[TOOL_SUMMARY]: ' + cleanText;
-  }
-
-  if (isNativeToolMediaAttachmentUser(msg)) {
-    const label = stripForeignStreamAnnotations(extractTextFromContent(msg.content)) || 'attached image(s)';
-    return '[TOOL_MEDIA]: ' + label;
-  }
-
-  if (isContextCheckpointMessage(msg)) {
-    const cpClean = stripForeignStreamAnnotations(extractTextFromContent(msg.content));
-    return cpClean ? '[CONTEXT_CHECKPOINT]:\n' + cpClean : '';
-  }
-
-  if (msg.role === 'user') {
-    const rawText = extractTextFromContent(msg.content);
-    const autoShotMatches = rawText ? [...String(rawText).matchAll(AUTO_SCREENSHOT_HEADER_REGEX)] : [];
-    const autoShotCount = autoShotMatches.length;
-    const cleanText = stripForeignStreamAnnotations(stripEphemeralUserDecorations(rawText));
-    const nonTextCount = Array.isArray(msg.content)
-      ? msg.content.filter((p) => p && typeof p === 'object' && p.type !== 'text').length
-      : 0;
-    const genuineMediaCount = Math.max(0, nonTextCount - autoShotCount);
-    const mediaTag = genuineMediaCount > 0 ? ' [附带 ' + genuineMediaCount + ' 个多模态附件]' : '';
-    const combined = (cleanText + mediaTag).trim();
-    if (!combined) return '';
-    return '[USER]: ' + combined;
-  }
-
-  const fallback = stripForeignStreamAnnotations(extractTextFromContent(msg.content));
-  return fallback ? '[' + String(msg.role).toUpperCase() + ']: ' + fallback : '';
-}
-
-export function formatTranscriptMessages(msgs) {
-  if (!Array.isArray(msgs) || msgs.length === 0) return '';
-  const entries = [];
-  for (let i = 0; i < msgs.length; i++) {
-    const m = msgs[i];
-    if (!m) continue;
-    if (
-      m.role === 'tool' &&
-      extractTextFromContent(m.content).trim() === '原始结果保留上下文摘要' &&
-      msgs.slice(i + 1).some((nextMsg) => isFrontendToolSummaryUser(nextMsg))
-    ) {
-      continue;
-    }
-    const formatted = formatMessageForTranscript(m);
-    if (formatted) entries.push(formatted);
-  }
-  return entries.join('\n---\n');
-}
-
-function extractDurableUserAnchors(messages) {
+function extractDurableUserAnchors(messages, committedPostCheckpointAnchorFps = null) {
   const anchors = [];
-  const prependBoundaryIdx = findOneRingPrependBoundary(messages);
+  const lastCheckpointIdx = findLastContextCheckpointIndex(messages);
+  const convStartIdx = findOneRingPrependBoundary(messages, committedPostCheckpointAnchorFps);
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i];
     if (!m || m.role === 'system' || m.role === 'developer') continue;
     if (m.role === 'tool' || m.role === 'assistant') continue;
-    if (prependBoundaryIdx > 0 && i < prependBoundaryIdx && !isContextCheckpointMessage(m)) continue;
+    if (lastCheckpointIdx > 0 && i < lastCheckpointIdx) continue;
+    if (convStartIdx > 0 && i < convStartIdx && i !== lastCheckpointIdx) continue;
     if (isTransientOneRingNotice(m)) continue;
     if (isTransientTrayMessage(m)) continue;
+    if (isEphemeralReminderMessage(m)) continue;
     if (isBackendTextToolPayloadUser(m)) continue;
     if (isFrontendToolSummaryUser(m)) continue;
     if (isNativeToolMediaAttachmentUser(m)) continue;
     if (isEphemeralContinuationPrompt(m)) continue;
+    if (isDshCompactionEnginePrompt(m)) continue;
+    if (isDshDerivedStateMessage(m)) continue;
+    if (
+      !Array.isArray(m.content) &&
+      extractTextFromContent(m.content).trim() === '' &&
+      m?.source?.kind === 'dsh-rewind'
+    ) {
+      continue;
+    }
     anchors.push({
       fp: computeAnchorFingerprint(m),
       raw: structuredClone(m),
@@ -568,13 +1409,13 @@ function extractDurableUserAnchors(messages) {
   return anchors;
 }
 
-function findTrailingEphemeralContinuationWithIndex(messages) {
+function findTrailingEphemeralContinuation(messages) {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (!m) continue;
-    if (isTransientOneRingNotice(m) || isTransientTrayMessage(m)) continue;
+    if (isTransientOneRingNotice(m) || isTransientTrayMessage(m) || isEphemeralReminderMessage(m) || isDshDerivedStateMessage(m)) continue;
     if (isEphemeralContinuationPrompt(m)) {
-      return { msg: structuredClone(m), msgIndex: i };
+      return structuredClone(m);
     }
     break;
   }
@@ -596,29 +1437,35 @@ function joinSystemText(sysMsgs) {
   return sysMsgs.map((m) => extractTextFromContent(m.content)).join('\n\n');
 }
 
-export function deriveTopicScopeKey(body, authHeader = '') {
-  const msgs = Array.isArray(body.messages) ? body.messages : [];
+export function deriveTopicKey(body, authHeader = '', reqHeaders = {}) {
+  const msgs = Array.isArray(body?.messages) ? body.messages : [];
+  const authFp = sha16(authHeader);
   const sysText = joinSystemText(collectSystemMessages(msgs)) || '';
   const topicMatch = sysText.match(/当前聊天记录文件路径:\s*([^\r\n]+)/);
   if (topicMatch) {
-    return 'topic_scope:' + sha16(authHeader) + ':' + topicMatch[1].trim();
+    return `topic:${authFp}:${topicMatch[1].trim()}`;
+  }
+  const affinityHeader =
+    reqHeaders?.['x-session-affinity'] ||
+    reqHeaders?.['x-session-id'] ||
+    reqHeaders?.['x-opencode-session'] ||
+    body?.prompt_cache_key ||
+    body?.session_id ||
+    '';
+  if (typeof affinityHeader === 'string' && affinityHeader.trim()) {
+    return `sess:${authFp}:${affinityHeader.trim()}`;
+  }
+  for (const m of msgs) {
+    if (m?.role !== 'user') continue;
+    const t = extractTextFromContent(m.content);
+    const tsMatch = t.match(/^Time sampled while preparing turn 1, step 1:\s*([^\r\n]+)/m);
+    if (tsMatch) {
+      return `dsh:${authFp}:${sha16(`${sysText.slice(0, 256)}|${tsMatch[1].trim()}`)}`;
+    }
   }
   const anchors = extractDurableUserAnchors(msgs);
   const firstUserFp = anchors[0]?.fp || 'empty';
-  return 'conv_scope:' + sha16(authHeader) + ':' + firstUserFp;
-}
-
-export function deriveTopicKey(body, authHeader = '') {
-  const msgs = Array.isArray(body.messages) ? body.messages : [];
-  const modelKey = String(body.model || 'default').trim();
-  const sysText = joinSystemText(collectSystemMessages(msgs)) || '';
-  const topicMatch = sysText.match(/当前聊天记录文件路径:\s*([^\r\n]+)/);
-  if (topicMatch) {
-    return `topic:${sha16(authHeader)}:${modelKey}:${topicMatch[1].trim()}`;
-  }
-  const anchors = extractDurableUserAnchors(msgs);
-  const firstUserFp = anchors[0]?.fp || 'empty';
-  return `conv:${sha16(authHeader)}:${modelKey}:${firstUserFp}`;
+  return `conv:${authFp}:${firstUserFp}`;
 }
 
 function mergeExtraContent(target, incoming) {
@@ -635,6 +1482,40 @@ function mergeExtraContent(target, incoming) {
   return out;
 }
 
+export function isErrorLikeText(text) {
+  if (typeof text !== 'string' || !text) return false;
+  return (
+    text.includes('[UPSTREAM_ERROR]') ||
+    text.includes('chatcmpl-VCP-upstream-error-') ||
+    text.includes("This request was blocked by Gemini's filters.") ||
+    text.includes('**流式响应中断**:') ||
+    /\[Historical Tool Call\b/i.test(text)
+  );
+}
+
+export function stripThinkBlocksAndComments(rawText) {
+  if (!rawText) return '';
+  return stripForeignStreamAnnotations(rawText)
+    .replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '')
+    .replace(/<thought>[\s\S]*?(?:<\/thought>|$)/gi, '')
+    .trim();
+}
+
+export function isAbortedOrErrorAssistantMessage(msg) {
+  if (!msg || msg.role !== 'assistant') return false;
+  if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) return false;
+  const raw = extractTextFromContent(msg.content);
+  return Boolean(raw && isErrorLikeText(raw));
+}
+
+export function isPureErrorAssistantMessage(msg) {
+  if (!isAbortedOrErrorAssistantMessage(msg)) return false;
+  const raw = extractTextFromContent(msg.content);
+  if (/\[Historical Tool Call\b/i.test(raw)) {
+    return stripThinkBlocksAndComments(raw).length === 0;
+  }
+  return stripForeignStreamAnnotations(raw).length === 0;
+}
 
 export function isSilentNoReplyToolCall(tc) {
   const rawArgs = tc?.function?.arguments;
@@ -647,19 +1528,40 @@ export function isSilentNoReplyToolCall(tc) {
   }
 }
 
-function assistantHasPendingTools(assistantMsg) {
+export function assistantHasPendingTools(assistantMsg) {
   if (!assistantMsg) return false;
   if (Array.isArray(assistantMsg.tool_calls) && assistantMsg.tool_calls.length > 0) {
     return assistantMsg.tool_calls.some((tc) => !isSilentNoReplyToolCall(tc));
   }
-  const text = extractTextFromContent(assistantMsg.content);
-  if (text.includes('<<<[TOOL_REQUEST]>>>') && text.includes('<<<[END_TOOL_REQUEST]>>>')) {
-    const blocks = text.split('<<<[TOOL_REQUEST]>>>').slice(1);
-    return blocks.some(
-      (b) => !/archery\s*:\s*「始(?:ESCAPE)?」\s*no_reply\s*「末(?:ESCAPE)?」/i.test(b)
-    );
+  const rawText = extractTextFromContent(assistantMsg.content);
+  if (!rawText || !/TOOL_REQUEST/i.test(rawText)) return false;
+  const scannable = stripProtectedRegionsForToolScan(rawText);
+  if (!scannable) return false;
+  const blockRegex = /<{2,4}\[TOOL_REQUEST\]>{2,4}([\s\S]*?)<{2,4}\[END_TOOL_REQUEST\]>{2,4}/gi;
+  let match;
+  while ((match = blockRegex.exec(scannable)) !== null) {
+    const body = match[1] || '';
+    const isArcherySilent =
+      /archery\s*:\s*[「{]始(?:ESCAPE)?[」}]\s*(?:no_reply|true)\s*[「{]末(?:ESCAPE)?[」}]/i.test(
+        body
+      );
+    if (!isArcherySilent) {
+      return true;
+    }
   }
   return false;
+}
+
+export function computeToolsControlFingerprint(body) {
+  const toolsNorm = body?.tools !== undefined ? body.tools : null;
+  const choiceNorm = body?.tool_choice !== undefined ? body.tool_choice : null;
+  return sha16(JSON.stringify({ tools: toolsNorm, tool_choice: choiceNorm }));
+}
+
+function computeToolCallSigKey(tc) {
+  const fnName = String(tc?.function?.name || '');
+  const fnArgs = String(tc?.function?.arguments || '');
+  return `${fnName}:${sha16(fnArgs)}`;
 }
 
 function buildSyntheticDanglingToolClosures(committedMessages) {
@@ -679,13 +1581,810 @@ function buildSyntheticDanglingToolClosures(committedMessages) {
     }));
 }
 
+function isGeminiFamilyModel(modelName) {
+  return /gemini/i.test(String(modelName || ''));
+}
+
+function stripCrossModelFieldsFromAssistant(msg, { stripSignatures = false, stripReasoning = false } = {}) {
+  const clone = structuredClone(msg);
+  if (stripSignatures && typeof clone.content === 'string') {
+    clone.content = stripUpstreamSignatureComments(clone.content);
+  }
+  if (stripReasoning) {
+    delete clone.reasoning_content;
+    delete clone.reasoning;
+    delete clone.reasoning_details;
+  }
+  return clone;
+}
+
+export function formatHandoffTranscript(messages, pendingStats = null) {
+  if (!Array.isArray(messages) || messages.length === 0) return '';
+  const entries = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (!m || m.role === 'system' || m.role === 'developer') continue;
+    if (isTransientTrayMessage(m) || isTransientOneRingNotice(m) || isDshRetiredPlaceholder(m)) {
+      continue;
+    }
+    if (m.role === 'assistant') {
+      if (isPureErrorAssistantMessage(m)) {
+        if (pendingStats) pendingStats.errorBubblesFiltered = (pendingStats.errorBubblesFiltered || 0) + 1;
+        continue;
+      }
+      const cleanedText = stripForeignStreamAnnotations(extractTextFromContent(m.content));
+      if (cleanedText && stripThinkBlocksAndComments(cleanedText).length > 0) {
+        entries.push(`[ASSISTANT]: ${cleanedText}`);
+      }
+      if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+        for (const tc of m.tool_calls) {
+          const fnName = tc?.function?.name || 'tool';
+          const fnArgs = tc?.function?.arguments || '{}';
+          entries.push(`[ARCHIVED TOOL DISPATCH (${tc?.id || 'call'})]: tool=${fnName} args=${fnArgs}`);
+        }
+      }
+      continue;
+    }
+    if (m.role === 'tool') {
+      if (
+        extractTextFromContent(m.content).trim() === '原始结果保留上下文摘要' &&
+        messages.slice(i + 1).some((nextMsg) => isFrontendToolSummaryUser(nextMsg))
+      ) {
+        continue;
+      }
+      const toolText = stripForeignStreamAnnotations(extractTextFromContent(m.content));
+      if (toolText) {
+        entries.push(`[TOOL RESULT (${m.tool_call_id || 'tool'})]: ${toolText}`);
+      }
+      continue;
+    }
+    if (isContextCheckpointMessage(m)) {
+      const cpClean = stripUpstreamSignatureComments(extractTextFromContent(m.content)).trim();
+      if (cpClean) entries.push(`[CONTEXT_CHECKPOINT]:\n${cpClean}`);
+      continue;
+    }
+    const userCleaned = stripForeignStreamAnnotations(
+      stripEphemeralUserDecorations(extractTextFromContent(m.content))
+    );
+    if (userCleaned) {
+      entries.push(`[USER]: ${userCleaned}`);
+    }
+  }
+  return entries.join('\n---\n');
+}
+
+export function sanitizeMessagesForTargetModel(
+  messages,
+  targetModel,
+  {
+    stripSignatures = false,
+    stripCrossModelReasoning = false,
+    signedToolCallsById = null,
+    signedToolCallsByCallSig = null,
+    allowTrailingPendingToolCall = false,
+  } = {}
+) {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+  const geminiTarget = isGeminiFamilyModel(targetModel);
+  const presentToolResultIds = new Set();
+  for (const m of messages) {
+    if (m && m.role === 'tool' && typeof m.tool_call_id === 'string' && m.tool_call_id) {
+      presentToolResultIds.add(m.tool_call_id);
+    }
+  }
+
+  const keptNativeCallIds = new Set();
+  const degradedCallMetaById = new Map();
+  const prepared = [];
+
+  const formatArchiveBlock = (entries) => [
+    ARCHIVED_TOOL_LOG_OPEN_TAG,
+    '(系统归档说明：以下为前序轮次已完成的历史工具执行记录摘要，仅供上下文参考；当前若需调用工具，请直接使用原生 function calling 工具接口，切勿在回复正文中输出或模仿此归档块。)',
+    ...entries,
+    ARCHIVED_TOOL_LOG_CLOSE_TAG,
+  ].join('\n');
+
+  const pushArchivedToolEntry = (entryText) => {
+    const prev = prepared[prepared.length - 1];
+    if (prev && prev.role === 'user' && Array.isArray(prev.__archiveEntries)) {
+      prev.__archiveEntries.push(entryText);
+      prev.content = formatArchiveBlock(prev.__archiveEntries);
+    } else {
+      const entries = [entryText];
+      prepared.push({
+        role: 'user',
+        content: formatArchiveBlock(entries),
+        __convertedToolResult: true,
+        __archiveEntries: entries,
+      });
+    }
+  };
+
+  for (let i = 0; i < messages.length; i++) {
+    const rawMsg = messages[i];
+    if (!rawMsg) continue;
+
+    if (rawMsg.role === 'assistant') {
+      if (isPureErrorAssistantMessage(rawMsg)) {
+        continue;
+      }
+      const m = stripCrossModelFieldsFromAssistant(rawMsg, {
+        stripSignatures,
+        stripReasoning: stripCrossModelReasoning,
+      });
+      if (typeof m.content === 'string' && /\[Historical Tool Call\b/i.test(m.content)) {
+        m.content = stripLegacyFakeToolLines(m.content);
+      }
+
+      if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+        const isLastMsg = i === messages.length - 1;
+        let canKeepNative = true;
+        const normalizedCalls = [];
+
+        for (const tc of m.tool_calls) {
+          if (!tc || typeof tc.id !== 'string' || !tc.id) {
+            canKeepNative = false;
+            break;
+          }
+          const hasResult = presentToolResultIds.has(tc.id) || (allowTrailingPendingToolCall && isLastMsg);
+          if (!hasResult) {
+            canKeepNative = false;
+            break;
+          }
+          const clonedTc = structuredClone(tc);
+          if (geminiTarget) {
+            let sig = clonedTc?.extra_content?.google?.thought_signature;
+            if (!sig && signedToolCallsById && signedToolCallsById.has(clonedTc.id)) {
+              const saved = signedToolCallsById.get(clonedTc.id);
+              if (saved?.extra_content) {
+                clonedTc.extra_content = structuredClone(saved.extra_content);
+                sig = clonedTc?.extra_content?.google?.thought_signature;
+              }
+            }
+            if (!sig && signedToolCallsByCallSig) {
+              const sigKey = computeToolCallSigKey(clonedTc);
+              const savedBySig = signedToolCallsByCallSig.get(sigKey);
+              if (savedBySig?.extra_content) {
+                clonedTc.extra_content = structuredClone(savedBySig.extra_content);
+                sig = clonedTc?.extra_content?.google?.thought_signature;
+              }
+            }
+            if (!sig) {
+              canKeepNative = false;
+              break;
+            }
+          } else {
+            delete clonedTc.extra_content;
+          }
+          normalizedCalls.push(clonedTc);
+        }
+
+        if (canKeepNative) {
+          m.tool_calls = normalizedCalls;
+          for (const tc of normalizedCalls) keptNativeCallIds.add(tc.id);
+          prepared.push(m);
+        } else {
+          // v1.3.7 Anti-Mimicry: NEVER write [Historical Tool Call ...] into assistant.content!
+          const orphanEntries = [];
+          for (const tc of m.tool_calls) {
+            const fnName = tc?.function?.name || 'tool';
+            const fnArgs = tc?.function?.arguments || '{}';
+            const callId = tc?.id || '';
+            if (callId && presentToolResultIds.has(callId)) {
+              degradedCallMetaById.set(callId, { fnName, fnArgs });
+            } else {
+              orphanEntries.push(`- 已归档未闭合工具请求: tool=${fnName} id=${callId || 'n/a'} args=${fnArgs}`);
+            }
+          }
+          delete m.tool_calls;
+          const visibleNatural = stripThinkBlocksAndComments(extractTextFromContent(m.content));
+          if (visibleNatural.length > 0) {
+            m.content = extractTextFromContent(m.content).trim();
+            prepared.push(m);
+          }
+          for (const oe of orphanEntries) {
+            pushArchivedToolEntry(oe);
+          }
+        }
+      } else {
+        const visibleCheck = stripThinkBlocksAndComments(extractTextFromContent(m.content));
+        if (visibleCheck.length > 0 || extractTextFromContent(m.content).trim().length > 0) {
+          prepared.push(m);
+        }
+      }
+      continue;
+    }
+
+    if (rawMsg.role === 'tool') {
+      if (keptNativeCallIds.has(rawMsg.tool_call_id)) {
+        prepared.push(structuredClone(rawMsg));
+      } else {
+        const toolText = extractTextFromContent(rawMsg.content);
+        const callMeta = degradedCallMetaById.get(rawMsg.tool_call_id);
+        const header = callMeta
+          ? `- 已完成工具调用: tool=${callMeta.fnName} id=${rawMsg.tool_call_id || 'tool'} args=${callMeta.fnArgs}`
+          : `- 已完成工具返回: id=${rawMsg.tool_call_id || 'tool'}`;
+        pushArchivedToolEntry(`${header}\n  返回结果:\n${toolText}`);
+      }
+      continue;
+    }
+
+    if (isDshRetiredPlaceholder(rawMsg)) {
+      continue;
+    }
+
+    prepared.push(structuredClone(rawMsg));
+  }
+
+  for (const m of prepared) {
+    if (m) {
+      delete m.__convertedToolResult;
+      delete m.__archiveEntries;
+    }
+  }
+  return prepared;
+}
+
+function collectNovelDshDerivedMessages(messages, startIdx, endIdx, seenHashes) {
+  const out = [];
+  const from = Math.max(0, startIdx);
+  const to = Math.min(messages.length, endIdx);
+  for (let i = from; i < to; i++) {
+    const m = messages[i];
+    if (!m || !isDshDerivedStateMessage(m) || isDshRetiredPlaceholder(m)) continue;
+    const text = extractTextFromContent(m.content).trim();
+    if (!text) continue;
+    const h = sha16(text);
+    if (!seenHashes.has(h)) {
+      seenHashes.add(h);
+      out.push(structuredClone(m));
+    }
+  }
+  return out;
+}
+
+function recordDshDerivedHashes(messages, seenHashes) {
+  for (const m of messages) {
+    if (!m || !isDshDerivedStateMessage(m) || isDshRetiredPlaceholder(m)) continue;
+    const text = extractTextFromContent(m.content).trim();
+    if (text) seenHashes.add(sha16(text));
+  }
+}
+
+export function hasStraviaShMarker(rawText) {
+  if (typeof rawText !== 'string' || !rawText.includes('<!--sh:')) return false;
+  STRAVIA_SH_MARKER_REGEX.lastIndex = 0;
+  return STRAVIA_SH_MARKER_REGEX.test(rawText);
+}
+
+export function measureMessageUtf8Bytes(msg) {
+  if (!msg || typeof msg !== 'object') return 0;
+  return Buffer.byteLength(JSON.stringify(msg), 'utf8');
+}
+
+export function measureMessagesUtf8Bytes(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return 0;
+  let total = 0;
+  for (const m of messages) {
+    total += measureMessageUtf8Bytes(m);
+  }
+  return total;
+}
+
+export function countMessageInlineMediaParts(msg) {
+  if (!msg || !Array.isArray(msg.content)) return 0;
+  let count = 0;
+  for (const part of msg.content) {
+    if (part && typeof part === 'object' && part.type !== 'text') {
+      count++;
+    }
+  }
+  return count;
+}
+
+export function measureMessageProjectedTextBytes(msg) {
+  if (!msg || typeof msg !== 'object') return 0;
+  const txt = extractTextFromContent(msg.content);
+  let bytes = Buffer.byteLength(txt, 'utf8') + 32;
+  const rc =
+    typeof msg.reasoning_content === 'string'
+      ? msg.reasoning_content
+      : typeof msg.reasoning === 'string'
+        ? msg.reasoning
+        : '';
+  if (rc) bytes += Buffer.byteLength(rc, 'utf8') + 32;
+  if (typeof msg.tool_call_id === 'string' && msg.tool_call_id) {
+    bytes += Buffer.byteLength(msg.tool_call_id, 'utf8') + 16;
+  }
+  if (Array.isArray(msg.tool_calls)) {
+    for (const tc of msg.tool_calls) {
+      bytes +=
+        Buffer.byteLength(String(tc?.id || ''), 'utf8') +
+        Buffer.byteLength(String(tc?.function?.name || ''), 'utf8') +
+        Buffer.byteLength(String(tc?.function?.arguments || ''), 'utf8') +
+        48;
+    }
+  }
+  return bytes;
+}
+
+export function measureMessagesProjectedTextBytes(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return 0;
+  let total = 0;
+  for (const m of messages) {
+    total += measureMessageProjectedTextBytes(m);
+  }
+  return total;
+}
+
+export function estimateMessagesHotTailTokens(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return 0;
+  let textBytes = 0;
+  let mediaCount = 0;
+  for (const m of messages) {
+    textBytes += measureMessageProjectedTextBytes(m);
+    mediaCount += countMessageInlineMediaParts(m);
+  }
+  return Math.ceil(textBytes / 3.5) + mediaCount * 320;
+}
+
+export function estimateMessagesTokens(messages) {
+  return estimateMessagesHotTailTokens(messages);
+}
+
+export function sanitizeHotTailAssistantForSoftLineage(
+  msg,
+  {
+    requireGeminiToolSignatures = false,
+    signedToolCallsById = null,
+    signedToolCallsByCallSig = null,
+  } = {}
+) {
+  const cloned = structuredClone(msg);
+  let bareReasoningStripped = false;
+  let missingToolSignature = false;
+
+  const rc =
+    typeof cloned.reasoning_content === 'string'
+      ? cloned.reasoning_content
+      : typeof cloned.reasoning === 'string'
+        ? cloned.reasoning
+        : '';
+  if (rc.length > 0 && !hasStraviaShMarker(rc)) {
+    delete cloned.reasoning_content;
+    delete cloned.reasoning;
+    delete cloned.reasoning_details;
+    bareReasoningStripped = true;
+  }
+
+  if (Array.isArray(cloned.tool_calls) && cloned.tool_calls.length > 0) {
+    cloned.tool_calls = cloned.tool_calls.map((tc) => {
+      if (tc?.extra_content?.google?.thought_signature) {
+        return tc;
+      }
+      const cachedById =
+        tc?.id && signedToolCallsById instanceof Map ? signedToolCallsById.get(tc.id) : null;
+      const sigKey = computeToolCallSigKey(tc);
+      const cachedBySig =
+        !cachedById && sigKey && signedToolCallsByCallSig instanceof Map
+          ? signedToolCallsByCallSig.get(sigKey)
+          : null;
+      const cached = cachedById || cachedBySig;
+      if (cached?.extra_content?.google?.thought_signature) {
+        const merged = structuredClone(tc);
+        merged.extra_content = mergeExtraContent(merged.extra_content, cached.extra_content);
+        return merged;
+      }
+      if (requireGeminiToolSignatures) {
+        missingToolSignature = true;
+      }
+      return tc;
+    });
+  }
+
+  return {
+    message: cloned,
+    bareReasoningStripped,
+    missingToolSignature,
+  };
+}
+
+export function canStraviaSoftLineageMatch(messagesSlice) {
+  if (!Array.isArray(messagesSlice) || messagesSlice.length < 2) return false;
+  const first = messagesSlice[0];
+  const last = messagesSlice[messagesSlice.length - 1];
+  if (!first || first.role !== 'user' || !last || last.role !== 'assistant') return false;
+  if (assistantHasPendingTools(last)) return false;
+
+  const calls = new Set();
+  const resolved = new Set();
+  let publicUnitCount = 0;
+  let evidenceBytes = 0;
+  let seenUser = false;
+  let seenStrongAnswer = false;
+
+  for (const m of messagesSlice) {
+    if (!m || m.role === 'system' || m.role === 'developer') return false;
+    if (m.role === 'user') {
+      const txt = extractTextFromContent(m.content);
+      seenUser = true;
+      publicUnitCount++;
+      evidenceBytes += Buffer.byteLength(JSON.stringify({ role: 'user', content: txt }), 'utf8');
+    } else if (m.role === 'assistant') {
+      const txt = extractTextFromContent(m.content);
+      const hasCalls = Array.isArray(m.tool_calls) && m.tool_calls.length > 0;
+      if (txt.length > 0 || !hasCalls) {
+        publicUnitCount++;
+        evidenceBytes += Buffer.byteLength(
+          JSON.stringify({ role: 'assistant', content: { type: 'text', text: txt } }),
+          'utf8'
+        );
+        if (
+          (seenUser || resolved.size > 0) &&
+          Buffer.byteLength(txt, 'utf8') >= STRAVIA_MIN_ANSWER_BYTES
+        ) {
+          seenStrongAnswer = true;
+        }
+      }
+      if (hasCalls) {
+        for (const tc of m.tool_calls) {
+          const id = tc?.id;
+          if (!id || calls.has(id)) return false;
+          calls.add(id);
+          publicUnitCount++;
+          evidenceBytes += Buffer.byteLength(
+            JSON.stringify({
+              role: 'assistant',
+              tool_call: {
+                id,
+                name: tc?.function?.name || '',
+                arguments: tc?.function?.arguments || '',
+              },
+            }),
+            'utf8'
+          );
+        }
+      }
+    } else if (m.role === 'tool') {
+      const id = m.tool_call_id;
+      if (!id || !calls.has(id) || resolved.has(id)) return false;
+      resolved.add(id);
+      const txt = extractTextFromContent(m.content);
+      publicUnitCount++;
+      evidenceBytes += Buffer.byteLength(
+        JSON.stringify({ role: 'tool', tool_call_id: id, content: txt }),
+        'utf8'
+      );
+    } else {
+      return false;
+    }
+  }
+
+  if (calls.size !== resolved.size) return false;
+  for (const id of calls) {
+    if (!resolved.has(id)) return false;
+  }
+
+  const lastVisText = extractTextFromContent(last.content);
+  if (hasStraviaShMarker(lastVisText)) {
+    return true;
+  }
+
+  if (
+    publicUnitCount >= 2 &&
+    evidenceBytes >= STRAVIA_MIN_MATCH_BYTES &&
+    ((seenUser && seenStrongAnswer) || (calls.size > 0 && seenStrongAnswer))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+export function extractRetainedHotTailFromCommitted(
+  committedMessages,
+  {
+    targetModel = 'gemini',
+    minTokens = DEFAULT_HOT_TAIL_MIN_TOKENS,
+    targetTokens = DEFAULT_HOT_TAIL_TARGET_TOKENS,
+    maxTokens = DEFAULT_HOT_TAIL_MAX_TOKENS,
+    maxBytes = DEFAULT_SOFT_LINEAGE_MAX_PAYLOAD_BYTES,
+    signedToolCallsById = null,
+    signedToolCallsByCallSig = null,
+  } = {}
+) {
+  if (!Array.isArray(committedMessages) || committedMessages.length === 0) {
+    return { ok: false, reason: 'empty_committed_tape' };
+  }
+  const nonSys = committedMessages.filter(
+    (m) => m && m.role !== 'system' && m.role !== 'developer'
+  );
+  if (nonSys.length < 2) {
+    return { ok: false, reason: 'insufficient_non_system_turns' };
+  }
+
+  const isTurnStartUser = (m) =>
+    m.role === 'user' &&
+    !isBackendTextToolPayloadUser(m) &&
+    !isNativeToolMediaAttachmentUser(m) &&
+    !isArchivedToolExecutionUser(m);
+
+  const groups = [];
+  let curGroup = null;
+  for (const m of nonSys) {
+    if (isTurnStartUser(m)) {
+      if (curGroup && curGroup.messages.length > 0) {
+        groups.push(curGroup);
+      }
+      curGroup = {
+        isCheckpointGroup: isContextCheckpointMessage(m),
+        anchorFp: isContextCheckpointMessage(m) ? null : computeAnchorFingerprint(m),
+        messages: [m],
+      };
+    } else if (curGroup) {
+      curGroup.messages.push(m);
+    }
+  }
+  if (curGroup && curGroup.messages.length > 0) {
+    groups.push(curGroup);
+  }
+
+  const realGroups = groups.filter((g) => !g.isCheckpointGroup);
+  if (realGroups.length === 0) {
+    return { ok: false, reason: 'no_real_turns_available' };
+  }
+  const newestGroup = realGroups[realGroups.length - 1];
+  const newestLastMsg = newestGroup.messages[newestGroup.messages.length - 1];
+  if (!newestLastMsg || newestLastMsg.role !== 'assistant' || assistantHasPendingTools(newestLastMsg)) {
+    return { ok: false, reason: 'latest_turn_incomplete' };
+  }
+
+  const requireGeminiSigs = isGeminiFamilyModel(targetModel);
+  const sanitizedGroups = [];
+  for (const g of realGroups) {
+    const cleanedMsgs = [];
+    let strippedInGroup = 0;
+    let groupInvalid = false;
+    for (const m of g.messages) {
+      if (m.role === 'assistant') {
+        const res = sanitizeHotTailAssistantForSoftLineage(m, {
+          requireGeminiToolSignatures: requireGeminiSigs,
+          signedToolCallsById,
+          signedToolCallsByCallSig,
+        });
+        if (res.missingToolSignature) {
+          groupInvalid = true;
+          break;
+        }
+        if (res.bareReasoningStripped) strippedInGroup++;
+        cleanedMsgs.push(res.message);
+      } else {
+        cleanedMsgs.push(structuredClone(m));
+      }
+    }
+    if (groupInvalid) {
+      if (g === newestGroup) {
+        return { ok: false, reason: 'missing_gemini_tool_signature_in_tail' };
+      }
+      sanitizedGroups.length = 0;
+      continue;
+    }
+    const gBytes = measureMessagesProjectedTextBytes(cleanedMsgs);
+    const gWireBytes = measureMessagesUtf8Bytes(cleanedMsgs);
+    const gTokens = estimateMessagesHotTailTokens(cleanedMsgs);
+    sanitizedGroups.push({
+      anchorFp: g.anchorFp,
+      messages: cleanedMsgs,
+      bytes: gBytes,
+      wireBytes: gWireBytes,
+      tokens: gTokens,
+      bareReasoningStripped: strippedInGroup,
+    });
+  }
+
+  if (sanitizedGroups.length === 0) {
+    return { ok: false, reason: 'no_valid_sanitized_groups' };
+  }
+
+  const maxWireBytes = DEFAULT_SOFT_LINEAGE_MAX_WIRE_BYTES;
+  const selected = [];
+  let accBytes = 0;
+  let accWireBytes = 0;
+  let accTokens = 0;
+  let strippedCount = 0;
+
+  for (let i = sanitizedGroups.length - 1; i >= 0; i--) {
+    const g = sanitizedGroups[i];
+    if (accBytes + g.bytes > maxBytes) {
+      break;
+    }
+    if (accWireBytes + g.wireBytes > maxWireBytes) {
+      break;
+    }
+    if (selected.length > 0 && accTokens + g.tokens > maxTokens) {
+      const candidateSoFar = selected.flatMap((x) => x.messages);
+      if (accTokens >= minTokens && canStraviaSoftLineageMatch(candidateSoFar)) {
+        break;
+      }
+    }
+    selected.unshift(g);
+    accBytes += g.bytes;
+    accWireBytes += g.wireBytes;
+    accTokens += g.tokens;
+    strippedCount += g.bareReasoningStripped;
+
+    if (accTokens >= targetTokens) {
+      const candidateSoFar = selected.flatMap((x) => x.messages);
+      if (canStraviaSoftLineageMatch(candidateSoFar)) {
+        break;
+      }
+    }
+  }
+
+  if (selected.length === 0) {
+    return { ok: false, reason: 'hot_tail_exceeds_380kb_ceiling' };
+  }
+
+  const finalMessages = selected.flatMap((x) => x.messages);
+  if (!canStraviaSoftLineageMatch(finalMessages)) {
+    return { ok: false, reason: 'tail_not_soft_lineage_matchable' };
+  }
+
+  const anchorFps = new Set(selected.map((x) => x.anchorFp).filter(Boolean));
+  return {
+    ok: true,
+    messages: finalMessages,
+    bytes: accBytes,
+    tokens: accTokens,
+    groupCount: selected.length,
+    bareReasoningStrippedCount: strippedCount,
+    anchorFps,
+  };
+}
+
+let cachedLinuxBootId = null;
+
+function readLinuxBootIdSync() {
+  if (cachedLinuxBootId) return cachedLinuxBootId;
+  try {
+    cachedLinuxBootId = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    return cachedLinuxBootId || 'linux';
+  } catch {
+    return 'linux';
+  }
+}
+
+function readProcPidEpochSync(pidStr, bootId) {
+  try {
+    const statRaw = fs.readFileSync(`/proc/${pidStr}/stat`, 'utf8');
+    const closeParen = statRaw.lastIndexOf(')');
+    if (closeParen === -1) return null;
+    const fieldsAfterComm = statRaw
+      .slice(closeParen + 1)
+      .trim()
+      .split(/\s+/);
+    const startTicks = fieldsAfterComm[19];
+    if (!startTicks) return null;
+    return `proc:${bootId}:${pidStr}:${startTicks}`;
+  } catch {
+    return null;
+  }
+}
+
+export function probeLocalLinuxStraviaEpoch(upstreamUrl) {
+  if (process.platform !== 'linux') return null;
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(upstreamUrl);
+  } catch {
+    return null;
+  }
+  const host = (parsedUrl.hostname || '').toLowerCase();
+  const isLocalHost =
+    host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]' || host === '0.0.0.0';
+  if (!isLocalHost) return null;
+
+  const bootId = readLinuxBootIdSync();
+  try {
+    const entries = fs.readdirSync('/proc');
+    const pids = entries.filter((name) => /^\d+$/.test(name)).sort((a, b) => Number(a) - Number(b));
+
+    for (const pid of pids) {
+      try {
+        const comm = fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim().toLowerCase();
+        if (comm.startsWith('stravia')) {
+          const ep = readProcPidEpochSync(pid, bootId);
+          if (ep) return ep;
+        }
+      } catch {
+        // Ignore transient process exit
+      }
+    }
+
+    const portNum = Number(parsedUrl.port || (parsedUrl.protocol === 'https:' ? 443 : 80));
+    if (Number.isInteger(portNum) && portNum > 0) {
+      const hexPort = portNum.toString(16).toUpperCase().padStart(4, '0');
+      const listenInodes = new Set();
+      for (const tcpFile of ['/proc/net/tcp', '/proc/net/tcp6']) {
+        try {
+          const lines = fs.readFileSync(tcpFile, 'utf8').split('\n');
+          for (let i = 1; i < lines.length; i++) {
+            const cols = lines[i].trim().split(/\s+/);
+            if (cols.length < 10) continue;
+            const localAddr = cols[1] || '';
+            const state = cols[3] || '';
+            const inode = cols[9] || '';
+            if (state === '0A' && localAddr.toUpperCase().endsWith(`:${hexPort}`) && inode !== '0') {
+              listenInodes.add(`socket:[${inode}]`);
+            }
+          }
+        } catch {
+          // Ignore unavailable proc net table
+        }
+      }
+      if (listenInodes.size > 0) {
+        for (const pid of pids) {
+          try {
+            const fds = fs.readdirSync(`/proc/${pid}/fd`);
+            for (const fd of fds) {
+              try {
+                const target = fs.readlinkSync(`/proc/${pid}/fd/${fd}`);
+                if (listenInodes.has(target)) {
+                  const ep = readProcPidEpochSync(pid, bootId);
+                  if (ep) return ep;
+                }
+              } catch {
+                // Ignore closed fd or permission boundary
+              }
+            }
+          } catch {
+            // Ignore unreadable /proc/<pid>/fd
+          }
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export class AgyChainGuard {
   constructor(options = {}) {
     this.upstreamUrl = String(options.upstreamUrl || '').replace(/\/+$/, '');
-    this.midTopicPolicy = options.midTopicPolicy || 'bootstrap_fresh_context';
+    this.midTopicPolicy = options.midTopicPolicy || 'passthrough_warn';
     this.maxTapes = Number.isInteger(options.maxTapes) && options.maxTapes > 0 ? options.maxTapes : DEFAULT_MAX_TAPES;
     this.tapeTtlMs = Number.isInteger(options.tapeTtlMs) && options.tapeTtlMs > 0 ? options.tapeTtlMs : DEFAULT_TAPE_TTL_MS;
     this.maxBodyBytes = Number.isInteger(options.maxBodyBytes) && options.maxBodyBytes > 0 ? options.maxBodyBytes : DEFAULT_MAX_BODY_BYTES;
+    this.softLineageCompaction = options.softLineageCompaction !== false;
+    this.hotTailMinTokens =
+      Number.isFinite(options.hotTailMinTokens) && options.hotTailMinTokens > 0
+        ? Math.floor(options.hotTailMinTokens)
+        : DEFAULT_HOT_TAIL_MIN_TOKENS;
+    this.hotTailTargetTokens =
+      Number.isFinite(options.hotTailTargetTokens) && options.hotTailTargetTokens >= this.hotTailMinTokens
+        ? Math.floor(options.hotTailTargetTokens)
+        : Math.max(this.hotTailMinTokens, DEFAULT_HOT_TAIL_TARGET_TOKENS);
+    this.hotTailMaxTokens =
+      Number.isFinite(options.hotTailMaxTokens) && options.hotTailMaxTokens >= this.hotTailTargetTokens
+        ? Math.floor(options.hotTailMaxTokens)
+        : Math.max(this.hotTailTargetTokens, DEFAULT_HOT_TAIL_MAX_TOKENS);
+    this.softLineageMaxPayloadBytes =
+      Number.isFinite(options.softLineageMaxPayloadBytes) && options.softLineageMaxPayloadBytes > 0
+        ? Math.floor(options.softLineageMaxPayloadBytes)
+        : DEFAULT_SOFT_LINEAGE_MAX_PAYLOAD_BYTES;
+    this.softLineageMaxAgeMs =
+      Number.isFinite(options.softLineageMaxAgeMs) && options.softLineageMaxAgeMs > 0
+        ? Math.floor(options.softLineageMaxAgeMs)
+        : DEFAULT_SOFT_LINEAGE_MAX_AGE_MS;
+    this._now = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
+    this._instanceEpochId = crypto.randomUUID();
+    this.straviaEpochProvider =
+      typeof options.straviaEpochProvider === 'function' ? options.straviaEpochProvider : null;
+    this.straviaEpochFile =
+      typeof options.straviaEpochFile === 'string' && options.straviaEpochFile.trim()
+        ? path.resolve(options.straviaEpochFile.trim())
+        : null;
     this.keepAliveMinMs =
       Number.isFinite(options.keepAliveMinMs) && options.keepAliveMinMs >= 0
         ? Math.floor(options.keepAliveMinMs)
@@ -694,46 +2393,587 @@ export class AgyChainGuard {
       Number.isFinite(options.keepAliveMaxMs) && options.keepAliveMaxMs >= this.keepAliveMinMs
         ? Math.floor(options.keepAliveMaxMs)
         : Math.max(this.keepAliveMinMs, DEFAULT_KEEPALIVE_MAX_MS);
+    const isDefaultKeepAliveBand =
+      this.keepAliveMinMs === DEFAULT_KEEPALIVE_MIN_MS &&
+      this.keepAliveMaxMs === DEFAULT_KEEPALIVE_MAX_MS;
+    const fallbackPreMin = isDefaultKeepAliveBand
+      ? DEFAULT_PRE_HEADER_KEEPALIVE_MIN_MS
+      : this.keepAliveMinMs;
+    const fallbackPreMax = isDefaultKeepAliveBand
+      ? DEFAULT_PRE_HEADER_KEEPALIVE_MAX_MS
+      : this.keepAliveMaxMs;
+    this.preHeaderKeepAliveMinMs =
+      Number.isFinite(options.preHeaderKeepAliveMinMs) && options.preHeaderKeepAliveMinMs >= 0
+        ? Math.floor(options.preHeaderKeepAliveMinMs)
+        : fallbackPreMin;
+    this.preHeaderKeepAliveMaxMs =
+      Number.isFinite(options.preHeaderKeepAliveMaxMs) &&
+      options.preHeaderKeepAliveMaxMs >= this.preHeaderKeepAliveMinMs
+        ? Math.floor(options.preHeaderKeepAliveMaxMs)
+        : Math.max(this.preHeaderKeepAliveMinMs, fallbackPreMax);
+    this.upstreamHeadersTimeoutMs =
+      Number.isFinite(options.upstreamHeadersTimeoutMs) && options.upstreamHeadersTimeoutMs >= 0
+        ? Math.floor(options.upstreamHeadersTimeoutMs)
+        : DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS;
+    this.upstreamBodyTimeoutMs =
+      Number.isFinite(options.upstreamBodyTimeoutMs) && options.upstreamBodyTimeoutMs >= 0
+        ? Math.floor(options.upstreamBodyTimeoutMs)
+        : DEFAULT_UPSTREAM_BODY_TIMEOUT_MS;
     this.preDoneDrainMs =
       Number.isFinite(options.preDoneDrainMs) && options.preDoneDrainMs >= 0
         ? Math.floor(options.preDoneDrainMs)
         : DEFAULT_PRE_DONE_DRAIN_MS;
+    this.stateSnapshotPath =
+      typeof options.stateSnapshotPath === 'string' && options.stateSnapshotPath.trim()
+        ? path.resolve(options.stateSnapshotPath.trim())
+        : null;
+    this.snapshotDebounceMs =
+      Number.isFinite(options.snapshotDebounceMs) && options.snapshotDebounceMs >= 0
+        ? Math.floor(options.snapshotDebounceMs)
+        : DEFAULT_SNAPSHOT_DEBOUNCE_MS;
+    this._snapshotTimer = null;
+    this._snapshotWriteInFlight = false;
+    this._snapshotDirtyWhileWriting = false;
     this.tapes = new Map();
+    this.globalSignedToolCallsById = new Map();
+    this.globalSignedToolCallsByCallSig = new Map();
     this.stats = {
       requestsTotal: 0,
       tapesCreated: 0,
+      tapesRestored: 0,
+      signaturesRestored: 0,
+      stateSnapshotsSaved: 0,
+      degradedToolArchivesEmitted: 0,
       tapesEvicted: 0,
-      compactionResets: 0,
-      compactionSiblingTapesEvicted: 0,
       rewindsDetected: 0,
+      compactionsHandled: 0,
+      softLineageCompactionsGrafted: 0,
+      softLineageColdFallbacks: 0,
+      softLineageBareReasoningStripped: 0,
+      auxiliaryCompactionsBypassed: 0,
+      modelSwitchesHandled: 0,
+      toolModeSwitchesHandled: 0,
       midTopicWarnings: 0,
       midTopicBootstrapped: 0,
-      crossModelHandoffs: 0,
-      crossModelSyncs: 0,
-      crossModelSyncedMessages: 0,
       errorBubblesFiltered: 0,
       trayDeltasCompacted: 0,
+      trayDiaryEntriesDeduped: 0,
+      trayDistantRecallsWoken: 0,
+      trayNotFoundEchoesFiltered: 0,
+      trayCharsSaved: 0,
       flowlockContinuations: 0,
       multimodalToolContinuations: 0,
       oneRingPrependsFolded: 0,
       silentToolsClosed: 0,
       flowlockCommentsShielded: 0,
+      vcpTextToolEscapesHealed: 0,
       keepAlivePulsesSent: 0,
+      preHeaderKeepAlivePulsesSent: 0,
       keepAliveFramesSent: 0,
+      upstreamHeadersTimeouts: 0,
+      upstreamBodyTimeouts: 0,
       turnsCommitted: 0,
       abortedOrFailedNotCommitted: 0,
       rejectReasons: {
         non200OrNonSse: 0,
         clientClosedBeforeDone: 0,
+        upstreamHeadersTimeout: 0,
+        upstreamBodyTimeout: 0,
         streamReadError: 0,
         sseError: 0,
         incompleteNoFinish: 0,
       },
       proxiedNonChatRequests: 0,
     };
+
+    if (this.stateSnapshotPath) {
+      this.loadStateSnapshotSync();
+    }
   }
 
-  pruneExpiredAndExcessTapes(now = Date.now()) {
+  probeStraviaEpoch() {
+    if (this.straviaEpochProvider) {
+      try {
+        const val = this.straviaEpochProvider();
+        return typeof val === 'string' && val.trim() ? val.trim() : null;
+      } catch {
+        return null;
+      }
+    }
+    if (this.straviaEpochFile) {
+      try {
+        const st = fs.statSync(this.straviaEpochFile);
+        const content = fs.readFileSync(this.straviaEpochFile, 'utf8').trim();
+        return `file:${content || Math.floor(st.mtimeMs)}`;
+      } catch {
+        return null;
+      }
+    }
+    if (process.platform === 'linux') {
+      let isLocal = false;
+      try {
+        const u = new URL(this.upstreamUrl);
+        const h = (u.hostname || '').toLowerCase();
+        isLocal = h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]' || h === '0.0.0.0';
+      } catch {
+        isLocal = false;
+      }
+      if (isLocal) {
+        return probeLocalLinuxStraviaEpoch(this.upstreamUrl);
+      }
+    }
+    return `inproc:${this._instanceEpochId}`;
+  }
+
+  tryBuildSoftLineageCompactionPlan({
+    requestedModel,
+    prevTrack,
+    topicScopedMsgs,
+    userAnchors,
+    oneRingHandoffBlock,
+    currentSysJoined,
+    latestTrayText,
+    latestReminderBlock,
+    latestOneRingNotice,
+    pendingStats,
+  }) {
+    const currentEpoch = this.probeStraviaEpoch();
+    if (!currentEpoch || !prevTrack.lastStraviaEpoch || currentEpoch !== prevTrack.lastStraviaEpoch) {
+      return { ok: false, reason: 'stravia_epoch_mismatch' };
+    }
+
+    const now = this._now();
+    if (
+      !prevTrack.lastCommittedAt ||
+      now - prevTrack.lastCommittedAt < 0 ||
+      now - prevTrack.lastCommittedAt > this.softLineageMaxAgeMs
+    ) {
+      return { ok: false, reason: 'ttl_expired_12h' };
+    }
+
+    const lastCheckpointIdx = findLastContextCheckpointIndex(topicScopedMsgs);
+    if (lastCheckpointIdx === -1) {
+      return { ok: false, reason: 'missing_checkpoint_message' };
+    }
+    const prevAnchorFpSet = new Set(
+      (prevTrack.anchorCheckpoints || []).map((cp) => cp?.fp).filter(Boolean)
+    );
+    let lastSeenAnchorFpAfterCheckpoint = null;
+    for (let i = lastCheckpointIdx + 1; i < topicScopedMsgs.length; i++) {
+      const m = topicScopedMsgs[i];
+      if (!m || m.role === 'system' || m.role === 'developer') continue;
+      if (
+        m.role === 'user' &&
+        !isTransientOneRingNotice(m) &&
+        !isTransientTrayMessage(m) &&
+        !isEphemeralReminderMessage(m) &&
+        !isBackendTextToolPayloadUser(m) &&
+        !isFrontendToolSummaryUser(m) &&
+        !isNativeToolMediaAttachmentUser(m) &&
+        !isEphemeralContinuationPrompt(m) &&
+        !isDshCompactionEnginePrompt(m) &&
+        !isDshDerivedStateMessage(m)
+      ) {
+        lastSeenAnchorFpAfterCheckpoint = computeAnchorFingerprint(m);
+      } else if (m.role === 'assistant') {
+        if (!lastSeenAnchorFpAfterCheckpoint || !prevAnchorFpSet.has(lastSeenAnchorFpAfterCheckpoint)) {
+          return { ok: false, reason: 'unverified_foreign_assistant_tail' };
+        }
+      }
+    }
+
+    const graftedTrack = this.cloneTrack(prevTrack);
+    graftedTrack.turnSeq = (prevTrack.turnSeq || 1) + 1;
+    graftedTrack.committedMessages = [];
+    graftedTrack.anchorCheckpoints = [];
+    recordDshDerivedHashes(topicScopedMsgs, graftedTrack.seenDshDerivedHashes);
+
+    const sysDiff = computeSystemDiff(
+      graftedTrack.frozenSystemJoined,
+      currentSysJoined,
+      graftedTrack.seenSysHashes
+    );
+    const trayMetrics = {
+      diaryEntriesDeduped: 0,
+      distantRecallsWoken: 0,
+      notFoundEchoesFiltered: 0,
+      plainBlocksDeduped: 0,
+      charsSaved: 0,
+    };
+    const trayBlock = extractNovelTrayDelta(
+      latestTrayText,
+      graftedTrack.seenTrayHashes,
+      trayMetrics,
+      { turnSeq: graftedTrack.turnSeq, seenRagMeta: graftedTrack.seenRagMeta }
+    );
+
+    const checkpointOutMsg = structuredClone(topicScopedMsgs[lastCheckpointIdx]);
+
+    const trailingCont = findTrailingEphemeralContinuation(topicScopedMsgs);
+    const prefixAdditions = [sysDiff, trayBlock, latestReminderBlock, latestOneRingNotice]
+      .filter(Boolean)
+      .join('\n\n');
+
+    let tailUserOutMsgs;
+    if (userAnchors.length >= 2) {
+      const lastUser = structuredClone(userAnchors[userAnchors.length - 1].raw);
+      if (prefixAdditions) {
+        prependTextToUserMessage(lastUser, prefixAdditions);
+      }
+      tailUserOutMsgs = [lastUser];
+      if (trailingCont) {
+        tailUserOutMsgs.push(trailingCont);
+      }
+    } else if (trailingCont) {
+      const contClone = structuredClone(trailingCont);
+      if (prefixAdditions) {
+        prependTextToUserMessage(contClone, prefixAdditions);
+      }
+      tailUserOutMsgs = [contClone];
+    } else {
+      const synthCont = {
+        role: 'user',
+        content: '[系统提示:] 请继承上方上下文压缩快照与近期对话脉络继续当前工作。',
+      };
+      if (prefixAdditions) {
+        prependTextToUserMessage(synthCont, prefixAdditions);
+      }
+      tailUserOutMsgs = [synthCont];
+    }
+
+    // v1.3.11 Fix: Stravia SoftLineageIndex TailWindow (512KB) projects ONLY text/tool units,
+    // NEVER inline Base64 audio/image blobs! Exempt current user turn's multimodal attachments
+    // from the 380KB projected-text budget while still enforcing the 48MB raw HTTP wire ceiling.
+    const fixedWireBytes = measureMessagesUtf8Bytes([checkpointOutMsg, ...tailUserOutMsgs]);
+    if (fixedWireBytes > DEFAULT_SOFT_LINEAGE_MAX_WIRE_BYTES) {
+      return { ok: false, reason: 'wire_payload_exceeds_48mb_ceiling' };
+    }
+    const fixedProjectedBytes = measureMessagesProjectedTextBytes([
+      checkpointOutMsg,
+      ...tailUserOutMsgs,
+    ]);
+    const remainingHotTailBytes = this.softLineageMaxPayloadBytes - fixedProjectedBytes;
+    if (remainingHotTailBytes < STRAVIA_MIN_MATCH_BYTES) {
+      return { ok: false, reason: 'payload_exceeds_380kb_ceiling' };
+    }
+
+    const hotTail = extractRetainedHotTailFromCommitted(prevTrack.committedMessages, {
+      targetModel: requestedModel,
+      minTokens: this.hotTailMinTokens,
+      targetTokens: this.hotTailTargetTokens,
+      maxTokens: this.hotTailMaxTokens,
+      maxBytes: remainingHotTailBytes,
+      signedToolCallsById: graftedTrack.signedToolCallsById,
+      signedToolCallsByCallSig: graftedTrack.signedToolCallsByCallSig,
+    });
+    if (!hotTail.ok) {
+      return { ok: false, reason: hotTail.reason };
+    }
+
+    // Deduplicate OneRing DB-prepended messages that are already verbatim in hotTail.messages
+    if (oneRingHandoffBlock) {
+      prependTextToUserMessage(checkpointOutMsg, oneRingHandoffBlock);
+    }
+
+    if (userAnchors.length > 2) {
+      for (let k = 1; k < userAnchors.length - 1; k++) {
+        if (!hotTail.anchorFps.has(userAnchors[k].fp)) {
+          return { ok: false, reason: 'intermediate_anchor_not_in_retained_tail' };
+        }
+      }
+    }
+
+    const nonSysOutbound = [checkpointOutMsg, ...hotTail.messages, ...tailUserOutMsgs];
+    const totalProjectedBytes = measureMessagesProjectedTextBytes(nonSysOutbound);
+    if (totalProjectedBytes > this.softLineageMaxPayloadBytes) {
+      return { ok: false, reason: 'payload_exceeds_380kb_ceiling' };
+    }
+    if (measureMessagesUtf8Bytes(nonSysOutbound) > DEFAULT_SOFT_LINEAGE_MAX_WIRE_BYTES) {
+      return { ok: false, reason: 'wire_payload_exceeds_48mb_ceiling' };
+    }
+
+    if (trayBlock) pendingStats.hasTrayDelta = true;
+    pendingStats.trayDiaryEntriesDeduped += trayMetrics.diaryEntriesDeduped;
+    pendingStats.trayDistantRecallsWoken += trayMetrics.distantRecallsWoken;
+    pendingStats.trayNotFoundEchoesFiltered += trayMetrics.notFoundEchoesFiltered;
+    pendingStats.trayCharsSaved += trayMetrics.charsSaved;
+    if (trailingCont) {
+      pendingStats.isFlowlockContinuation = true;
+    }
+
+    const outboundMessages = [
+      ...structuredClone(graftedTrack.frozenSystemMessages),
+      ...nonSysOutbound,
+    ];
+    return {
+      ok: true,
+      graftedTrack,
+      outboundMessages,
+      bareReasoningStrippedCount: hotTail.bareReasoningStrippedCount,
+      hotTailBytes: hotTail.bytes,
+      hotTailTokens: hotTail.tokens,
+    };
+  }
+
+  rememberGlobalSignedToolCall(tc) {
+    if (!tc?.extra_content?.google?.thought_signature) return;
+    const cloned = structuredClone(tc);
+    if (tc.id) {
+      if (this.globalSignedToolCallsById.has(tc.id)) {
+        this.globalSignedToolCallsById.delete(tc.id);
+      }
+      this.globalSignedToolCallsById.set(tc.id, cloned);
+      while (this.globalSignedToolCallsById.size > DEFAULT_GLOBAL_SIG_CACHE_MAX) {
+        const oldest = this.globalSignedToolCallsById.keys().next().value;
+        if (oldest === undefined) break;
+        this.globalSignedToolCallsById.delete(oldest);
+      }
+    }
+    const sigKey = computeToolCallSigKey(tc);
+    if (sigKey) {
+      if (this.globalSignedToolCallsByCallSig.has(sigKey)) {
+        this.globalSignedToolCallsByCallSig.delete(sigKey);
+      }
+      this.globalSignedToolCallsByCallSig.set(sigKey, cloned);
+      while (this.globalSignedToolCallsByCallSig.size > DEFAULT_GLOBAL_SIG_CACHE_MAX) {
+        const oldest = this.globalSignedToolCallsByCallSig.keys().next().value;
+        if (oldest === undefined) break;
+        this.globalSignedToolCallsByCallSig.delete(oldest);
+      }
+    }
+  }
+
+  harvestSignedToolCallsFromMessages(messages) {
+    if (!Array.isArray(messages)) return;
+    for (const m of messages) {
+      if (!m || m.role !== 'assistant' || !Array.isArray(m.tool_calls)) continue;
+      for (const tc of m.tool_calls) {
+        if (tc?.extra_content?.google?.thought_signature) {
+          this.rememberGlobalSignedToolCall(tc);
+        }
+      }
+    }
+  }
+
+  serializeStateSnapshot() {
+    const serializedTapes = [];
+    for (const [topicKey, sess] of this.tapes.entries()) {
+      const tracksArr = [];
+      if (sess.modelTracks instanceof Map) {
+        for (const [mKey, tVal] of sess.modelTracks.entries()) {
+          tracksArr.push([
+            mKey,
+            {
+              model: tVal.model,
+              frozenSystemMessages: tVal.frozenSystemMessages || [],
+              frozenSystemJoined: tVal.frozenSystemJoined || '',
+              frozenControls: tVal.frozenControls || {},
+              turnSeq: tVal.turnSeq || 0,
+              seenTrayHashes: [...(tVal.seenTrayHashes || [])],
+              seenRagMeta: tVal.seenRagMeta instanceof Map ? [...tVal.seenRagMeta.entries()] : [],
+              seenSysHashes: [...(tVal.seenSysHashes || [])],
+              seenDshDerivedHashes: [...(tVal.seenDshDerivedHashes || [])],
+              signedToolCallsById:
+                tVal.signedToolCallsById instanceof Map ? [...tVal.signedToolCallsById.entries()] : [],
+              signedToolCallsByCallSig:
+                tVal.signedToolCallsByCallSig instanceof Map
+                  ? [...tVal.signedToolCallsByCallSig.entries()]
+                  : [],
+              committedMessages: tVal.committedMessages || [],
+              anchorCheckpoints: tVal.anchorCheckpoints || [],
+              lastCommittedAt: tVal.lastCommittedAt || 0,
+              lastStraviaEpoch: tVal.lastStraviaEpoch || null,
+            },
+          ]);
+        }
+      }
+      serializedTapes.push([
+        topicKey,
+        {
+          topicKey: sess.topicKey,
+          activeModel: sess.activeModel,
+          modelTracks: tracksArr,
+          canonicalCompletedByAnchor:
+            sess.canonicalCompletedByAnchor instanceof Map
+              ? [...sess.canonicalCompletedByAnchor.entries()]
+              : [],
+          committedMessages: sess.committedMessages || [],
+          anchorCheckpoints: sess.anchorCheckpoints || [],
+          updatedAt: sess.updatedAt || this._now(),
+        },
+      ]);
+    }
+    return {
+      schemaVersion: 1,
+      guardVersion: GUARD_VERSION,
+      savedAt: this._now(),
+      globalSignedById: [...this.globalSignedToolCallsById.entries()],
+      globalSignedByCallSig: [...this.globalSignedToolCallsByCallSig.entries()],
+      tapes: serializedTapes,
+    };
+  }
+
+  loadStateSnapshotSync() {
+    if (!this.stateSnapshotPath) return false;
+    try {
+      if (!fs.existsSync(this.stateSnapshotPath)) return false;
+      const raw = fs.readFileSync(this.stateSnapshotPath, 'utf8');
+      if (!raw || !raw.trim()) return false;
+      const parsed = JSON.parse(raw);
+      if (!parsed || parsed.schemaVersion !== 1) return false;
+
+      let restoredSigs = 0;
+      if (Array.isArray(parsed.globalSignedById)) {
+        for (const [k, v] of parsed.globalSignedById) {
+          if (k && v?.extra_content?.google?.thought_signature) {
+            this.globalSignedToolCallsById.set(k, v);
+            restoredSigs++;
+          }
+        }
+      }
+      if (Array.isArray(parsed.globalSignedByCallSig)) {
+        for (const [k, v] of parsed.globalSignedByCallSig) {
+          if (k && v?.extra_content?.google?.thought_signature) {
+            this.globalSignedToolCallsByCallSig.set(k, v);
+          }
+        }
+      }
+
+      const now = this._now();
+      let restoredTapes = 0;
+      if (Array.isArray(parsed.tapes)) {
+        for (const entry of parsed.tapes) {
+          if (!Array.isArray(entry) || entry.length < 2) continue;
+          const [topicKey, s] = entry;
+          if (!topicKey || !s || now - (s.updatedAt || 0) > this.tapeTtlMs) continue;
+          const modelTracks = new Map();
+          if (Array.isArray(s.modelTracks)) {
+            for (const [mKey, rt] of s.modelTracks) {
+              if (!mKey || !rt) continue;
+              const byId = new Map(Array.isArray(rt.signedToolCallsById) ? rt.signedToolCallsById : []);
+              const bySig = new Map(
+                Array.isArray(rt.signedToolCallsByCallSig) ? rt.signedToolCallsByCallSig : []
+              );
+              for (const tc of byId.values()) {
+                if (tc?.extra_content?.google?.thought_signature && !this.globalSignedToolCallsById.has(tc.id)) {
+                  this.rememberGlobalSignedToolCall(tc);
+                  restoredSigs++;
+                }
+              }
+              modelTracks.set(mKey, {
+                model: rt.model || mKey,
+                frozenSystemMessages: Array.isArray(rt.frozenSystemMessages) ? rt.frozenSystemMessages : [],
+                frozenSystemJoined: String(rt.frozenSystemJoined || ''),
+                frozenControls: rt.frozenControls || {},
+                turnSeq: Number(rt.turnSeq || 0),
+                seenTrayHashes: new Set(Array.isArray(rt.seenTrayHashes) ? rt.seenTrayHashes : []),
+                seenRagMeta: new Map(Array.isArray(rt.seenRagMeta) ? rt.seenRagMeta : []),
+                seenSysHashes: new Set(Array.isArray(rt.seenSysHashes) ? rt.seenSysHashes : []),
+                seenDshDerivedHashes: new Set(
+                  Array.isArray(rt.seenDshDerivedHashes) ? rt.seenDshDerivedHashes : []
+                ),
+                signedToolCallsById: byId,
+                signedToolCallsByCallSig: bySig,
+                committedMessages: Array.isArray(rt.committedMessages) ? rt.committedMessages : [],
+                anchorCheckpoints: Array.isArray(rt.anchorCheckpoints) ? rt.anchorCheckpoints : [],
+                lastCommittedAt: Number(rt.lastCommittedAt || 0),
+                lastStraviaEpoch: typeof rt.lastStraviaEpoch === 'string' ? rt.lastStraviaEpoch : null,
+              });
+            }
+          }
+          this.tapes.set(topicKey, {
+            topicKey: s.topicKey || topicKey,
+            activeModel: s.activeModel || 'default',
+            modelTracks,
+            canonicalCompletedByAnchor: new Map(
+              Array.isArray(s.canonicalCompletedByAnchor) ? s.canonicalCompletedByAnchor : []
+            ),
+            committedMessages: Array.isArray(s.committedMessages) ? s.committedMessages : [],
+            anchorCheckpoints: Array.isArray(s.anchorCheckpoints) ? s.anchorCheckpoints : [],
+            updatedAt: s.updatedAt || now,
+          });
+          restoredTapes++;
+        }
+      }
+      this.pruneExpiredAndExcessTapes(now);
+      this.stats.tapesRestored += restoredTapes;
+      this.stats.signaturesRestored += restoredSigs;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  flushStateSnapshotSync() {
+    if (this._snapshotTimer) {
+      clearTimeout(this._snapshotTimer);
+      this._snapshotTimer = null;
+    }
+    if (!this.stateSnapshotPath) return false;
+    try {
+      const dir = path.dirname(this.stateSnapshotPath);
+      fs.mkdirSync(dir, { recursive: true });
+      const payload = JSON.stringify(this.serializeStateSnapshot());
+      const tmpPath = `${this.stateSnapshotPath}.tmp.${process.pid}.${Date.now()}`;
+      fs.writeFileSync(tmpPath, payload, 'utf8');
+      try {
+        fs.renameSync(tmpPath, this.stateSnapshotPath);
+      } catch {
+        fs.writeFileSync(this.stateSnapshotPath, payload, 'utf8');
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {}
+      }
+      this.stats.stateSnapshotsSaved++;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  scheduleStateSnapshotSave() {
+    if (!this.stateSnapshotPath) return;
+    if (this._snapshotTimer) return;
+    if (this.snapshotDebounceMs === 0) {
+      this.flushStateSnapshotSync();
+      return;
+    }
+    this._snapshotTimer = setTimeout(async () => {
+      this._snapshotTimer = null;
+      if (this._snapshotWriteInFlight) {
+        this._snapshotDirtyWhileWriting = true;
+        return;
+      }
+      this._snapshotWriteInFlight = true;
+      try {
+        const dir = path.dirname(this.stateSnapshotPath);
+        await fs.promises.mkdir(dir, { recursive: true });
+        const payload = JSON.stringify(this.serializeStateSnapshot());
+        const tmpPath = `${this.stateSnapshotPath}.tmp.${process.pid}.${Date.now()}`;
+        await fs.promises.writeFile(tmpPath, payload, 'utf8');
+        try {
+          await fs.promises.rename(tmpPath, this.stateSnapshotPath);
+        } catch {
+          await fs.promises.writeFile(this.stateSnapshotPath, payload, 'utf8');
+          await fs.promises.unlink(tmpPath).catch(() => {});
+        }
+        this.stats.stateSnapshotsSaved++;
+      } catch {
+        // Non-fatal background snapshot failure
+      } finally {
+        this._snapshotWriteInFlight = false;
+        if (this._snapshotDirtyWhileWriting) {
+          this._snapshotDirtyWhileWriting = false;
+          this.scheduleStateSnapshotSave();
+        }
+      }
+    }, this.snapshotDebounceMs);
+    if (typeof this._snapshotTimer.unref === 'function') {
+      this._snapshotTimer.unref();
+    }
+  }
+
+  pruneExpiredAndExcessTapes(now = this._now()) {
     for (const [k, v] of this.tapes.entries()) {
       if (now - (v.updatedAt || 0) > this.tapeTtlMs) {
         this.tapes.delete(k);
@@ -748,66 +2988,125 @@ export class AgyChainGuard {
     }
   }
 
-  touchTape(topicKey, tapeState) {
-    tapeState.updatedAt = Date.now();
+  touchTape(topicKey, sessionState) {
+    sessionState.updatedAt = this._now();
     if (this.tapes.has(topicKey)) {
       this.tapes.delete(topicKey);
     }
-    this.tapes.set(topicKey, tapeState);
-    this.pruneExpiredAndExcessTapes(tapeState.updatedAt);
+    this.tapes.set(topicKey, sessionState);
+    this.pruneExpiredAndExcessTapes(sessionState.updatedAt);
   }
 
-  hasSiblingModelTape(baseTopicScope, currentModel, compactionEpochFp = null) {
-    if (!baseTopicScope) return false;
-    const targetModel = String(currentModel || 'default').trim();
-    const targetEpoch = compactionEpochFp ?? null;
-    for (const tape of this.tapes.values()) {
-      if (
-        tape &&
-        tape.baseTopicScope === baseTopicScope &&
-        (tape.compactionEpochFp ?? null) === targetEpoch &&
-        String(tape.frozenModel || 'default').trim() !== targetModel
-      ) {
-        return true;
+  cloneTrack(track) {
+    if (!track) return null;
+    return {
+      model: track.model,
+      frozenSystemMessages: structuredClone(track.frozenSystemMessages),
+      frozenSystemJoined: track.frozenSystemJoined,
+      frozenControls: structuredClone(track.frozenControls),
+      turnSeq: track.turnSeq || 0,
+      seenTrayHashes: new Set(track.seenTrayHashes),
+      seenRagMeta: new Map(
+        track.seenRagMeta
+          ? [...track.seenRagMeta.entries()].map(([k, v]) => [k, structuredClone(v)])
+          : []
+      ),
+      seenSysHashes: new Set(track.seenSysHashes),
+      seenDshDerivedHashes: new Set(track.seenDshDerivedHashes || []),
+      signedToolCallsById: new Map(
+        track.signedToolCallsById
+          ? [...track.signedToolCallsById.entries()].map(([k, v]) => [k, structuredClone(v)])
+          : []
+      ),
+      signedToolCallsByCallSig: new Map(
+        track.signedToolCallsByCallSig
+          ? [...track.signedToolCallsByCallSig.entries()].map(([k, v]) => [k, structuredClone(v)])
+          : []
+      ),
+      committedMessages: structuredClone(track.committedMessages),
+      anchorCheckpoints: structuredClone(track.anchorCheckpoints),
+      lastCommittedAt: track.lastCommittedAt || 0,
+      lastStraviaEpoch: track.lastStraviaEpoch || null,
+    };
+  }
+
+  cloneSession(existing) {
+    if (!existing) return null;
+    const modelTracks = new Map();
+    if (existing.modelTracks instanceof Map) {
+      for (const [mKey, tVal] of existing.modelTracks.entries()) {
+        modelTracks.set(mKey, this.cloneTrack(tVal));
       }
     }
-    return false;
+    return {
+      topicKey: existing.topicKey,
+      activeModel: existing.activeModel,
+      modelTracks,
+      canonicalCompletedByAnchor: new Map(
+        existing.canonicalCompletedByAnchor
+          ? [...existing.canonicalCompletedByAnchor.entries()].map(([k, v]) => [k, structuredClone(v)])
+          : []
+      ),
+      committedMessages: structuredClone(existing.committedMessages || []),
+      anchorCheckpoints: structuredClone(existing.anchorCheckpoints || []),
+      updatedAt: existing.updatedAt,
+    };
   }
 
-  evictStaleCompactionEpochTapes(baseTopicScope, activeEpochFp, keepTopicKey = null) {
-    if (!baseTopicScope || !activeEpochFp) return 0;
-    let evicted = 0;
-    for (const [k, tape] of this.tapes.entries()) {
-      if (k === keepTopicKey) continue;
-      if (
-        tape &&
-        tape.baseTopicScope === baseTopicScope &&
-        (tape.compactionEpochFp ?? null) !== activeEpochFp
-      ) {
-        this.tapes.delete(k);
-        evicted++;
-      }
-    }
-    return evicted;
-  }
-
-  normalizeOutboundRequest(body, authHeader = '') {
+  normalizeOutboundRequest(body, authHeader = '', reqHeaders = {}) {
     this.stats.requestsTotal++;
     this.pruneExpiredAndExcessTapes();
 
-    const baseTopicScope = deriveTopicScopeKey(body, authHeader);
-    const topicKey = deriveTopicKey(body, authHeader);
-    const msgs = Array.isArray(body.messages) ? body.messages : [];
+    const requestedModel = String(body?.model || 'default').trim();
+    const topicKey = deriveTopicKey(body, authHeader, reqHeaders);
+    const msgs = Array.isArray(body?.messages) ? body.messages : [];
+    this.harvestSignedToolCallsFromMessages(msgs);
     const incomingSysMsgs = collectSystemMessages(msgs);
     const currentSysJoined = joinSystemText(incomingSysMsgs);
     const trayMsgs = msgs.filter(isTransientTrayMessage);
     const latestTrayText = trayMsgs.map((m) => extractTextFromContent(m.content)).join('\n\n');
+    const ephemeralReminderMsgs = msgs.filter(isEphemeralReminderMessage);
+    const latestReminderBlock = ephemeralReminderMsgs
+      .map((m) => extractTextFromContent(m.content).trim())
+      .filter(Boolean)
+      .join('\n\n');
     const oneRingTailNotices = msgs.filter(isTransientOneRingNotice);
-    const latestOneRingNotice = oneRingTailNotices.length > 0
-      ? extractTextFromContent(oneRingTailNotices[oneRingTailNotices.length - 1].content).trim()
-      : '';
-    const currentCompactionEpoch = extractCompactionEpochFp(msgs);
-    const userAnchors = extractDurableUserAnchors(msgs);
+    const latestOneRingNotice =
+      oneRingTailNotices.length > 0
+        ? extractTextFromContent(oneRingTailNotices[oneRingTailNotices.length - 1].content).trim()
+        : '';
+
+    const lastNonTransientMsg = [...msgs]
+      .reverse()
+      .find(
+        (m) =>
+          m &&
+          !isTransientOneRingNotice(m) &&
+          !isTransientTrayMessage(m) &&
+          !isEphemeralReminderMessage(m)
+      );
+    const isDshAuxCompaction = Boolean(
+      lastNonTransientMsg && isDshCompactionEnginePrompt(lastNonTransientMsg)
+    );
+    const isVcpBackendAuxCompaction = isVcpBackendCompactionPrompt(currentSysJoined);
+    const isAuxiliaryCompaction = isDshAuxCompaction || isVcpBackendAuxCompaction;
+
+    const existingSessionForAnchors = this.tapes.get(topicKey) || null;
+    const existingTrackForAnchors = existingSessionForAnchors?.modelTracks?.get?.(requestedModel) || null;
+    let committedPostCheckpointAnchorFps = null;
+    if (existingTrackForAnchors && Array.isArray(existingTrackForAnchors.anchorCheckpoints)) {
+      const hasCommittedCheckpoint =
+        existingTrackForAnchors.committedMessages?.some?.((m) => isContextCheckpointMessage(m)) || false;
+      if (hasCommittedCheckpoint && existingTrackForAnchors.anchorCheckpoints.length > 1) {
+        committedPostCheckpointAnchorFps = new Set(
+          existingTrackForAnchors.anchorCheckpoints
+            .slice(1)
+            .map((cp) => cp?.fp)
+            .filter(Boolean)
+        );
+      }
+    }
+    const userAnchors = extractDurableUserAnchors(msgs, committedPostCheckpointAnchorFps);
 
     const trailingTools = [];
     for (let i = msgs.length - 1; i >= 0; i--) {
@@ -816,7 +3115,9 @@ export class AgyChainGuard {
         m &&
         (m.role === 'tool' ||
           isBackendTextToolPayloadUser(m) ||
-          isNativeToolMediaAttachmentUser(m))
+          isNativeToolMediaAttachmentUser(m) ||
+          isEphemeralReminderMessage(m) ||
+          (isDshDerivedStateMessage(m) && !isDshRetiredPlaceholder(m)))
       ) {
         trailingTools.unshift(structuredClone(m));
       } else {
@@ -829,100 +3130,189 @@ export class AgyChainGuard {
     if (!hasActualToolPayload) {
       trailingTools.length = 0;
     }
-    const isToolLoopContinuation = trailingTools.length > 0;
+    const isToolLoopContinuation = !isAuxiliaryCompaction && trailingTools.length > 0;
     const hasMultimodalToolMedia =
       isToolLoopContinuation && trailingTools.some((m) => isNativeToolMediaAttachmentUser(m));
 
-    const existingTape = this.tapes.get(topicKey) || null;
-    let workingTape = existingTape
-      ? {
-          topicKey: existingTape.topicKey,
-          baseTopicScope: existingTape.baseTopicScope || baseTopicScope,
-          compactionEpochFp: existingTape.compactionEpochFp ?? null,
-          frozenModel: existingTape.frozenModel,
-          frozenSystemMessages: structuredClone(existingTape.frozenSystemMessages),
-          frozenSystemJoined: existingTape.frozenSystemJoined,
-          frozenControls: structuredClone(existingTape.frozenControls),
-          seenTrayHashes: new Set(existingTape.seenTrayHashes),
-          seenSysHashes: new Set(existingTape.seenSysHashes),
-          committedMessages: structuredClone(existingTape.committedMessages),
-          anchorCheckpoints: structuredClone(existingTape.anchorCheckpoints),
-          updatedAt: existingTape.updatedAt,
-        }
-      : null;
+    const existingSession = this.tapes.get(topicKey) || null;
+    let stagedSession = this.cloneSession(existingSession);
+    const isNewSession = !stagedSession;
+    const isModelSwitch = Boolean(
+      stagedSession && stagedSession.activeModel && stagedSession.activeModel !== requestedModel
+    );
+
+    if (!stagedSession) {
+      stagedSession = {
+        topicKey,
+        activeModel: requestedModel,
+        modelTracks: new Map(),
+        canonicalCompletedByAnchor: new Map(),
+        committedMessages: [],
+        anchorCheckpoints: [],
+        updatedAt: Date.now(),
+      };
+    }
+
+    let workingTrack = stagedSession.modelTracks.get(requestedModel) || null;
+    const incomingToolsFp = computeToolsControlFingerprint(body);
 
     const pendingStats = {
-      isNewTape: false,
-      isCompactionReset: false,
+      isNewTape: isNewSession,
       isRewind: false,
+      isCompactionReanchor: false,
+      isSoftLineageCompactionGrafted: false,
+      isSoftLineageColdFallback: false,
+      bareReasoningStripped: 0,
+      softLineageFallbackReason: null,
+      isModelSwitch,
+      isToolModeSwitch: false,
       isMidTopicBootstrap: false,
-      isCrossModelHandoff: false,
-      isCrossModelSync: false,
-      crossModelSyncedMessages: 0,
       isMidTopicWarn: false,
       hasTrayDelta: false,
+      trayDiaryEntriesDeduped: 0,
+      trayDistantRecallsWoken: 0,
+      trayNotFoundEchoesFiltered: 0,
+      trayCharsSaved: 0,
+      errorBubblesFiltered: 0,
       isFlowlockContinuation: false,
       isMultimodalToolContinuation: hasMultimodalToolMedia,
       oneRingPrependsFolded: 0,
       danglingToolsClosed: 0,
-      errorBubblesFiltered: 0,
     };
 
-    if (
-      workingTape &&
-      !isToolLoopContinuation &&
-      currentCompactionEpoch &&
-      (workingTape.compactionEpochFp ?? null) !== currentCompactionEpoch
-    ) {
-      pendingStats.isCompactionReset = true;
-      workingTape = null;
+    if (isAuxiliaryCompaction) {
+      let auxMessages;
+      const borrowExistingTrack = Boolean(
+        isDshAuxCompaction &&
+          !isVcpBackendAuxCompaction &&
+          workingTrack &&
+          workingTrack.committedMessages.length > 0
+      );
+      if (borrowExistingTrack) {
+        auxMessages = [
+          ...structuredClone(workingTrack.committedMessages),
+          structuredClone(lastNonTransientMsg),
+        ];
+      } else {
+        const nonSys = msgs.filter(
+          (m) =>
+            m &&
+            m.role !== 'system' &&
+            m.role !== 'developer' &&
+            !isTransientTrayMessage(m) &&
+            !isEphemeralReminderMessage(m) &&
+            !isTransientOneRingNotice(m)
+        );
+        auxMessages = [
+          ...structuredClone(incomingSysMsgs),
+          ...sanitizeMessagesForTargetModel(nonSys, requestedModel, {
+            stripSignatures: true,
+            stripCrossModelReasoning: true,
+          }),
+        ];
+      }
+      const tempTrack = borrowExistingTrack
+        ? workingTrack
+        : {
+            model: requestedModel,
+            frozenControls: {
+              temperature: body.temperature,
+              top_p: body.top_p,
+              reasoning_effort: body.reasoning_effort,
+              tools: body.tools ? structuredClone(body.tools) : undefined,
+              tool_choice: body.tool_choice ? structuredClone(body.tool_choice) : undefined,
+              toolsFp: incomingToolsFp,
+            },
+          };
+      return {
+        topicKey,
+        requestedModel,
+        stagedSession,
+        stagedTrack: borrowExistingTrack ? workingTrack : null,
+        pendingStats,
+        userAnchors,
+        isToolLoopContinuation: false,
+        doNotCommit: true,
+        outboundBody: this.buildOutboundBody(body, tempTrack, auxMessages),
+      };
     }
 
-    if (workingTape && !isToolLoopContinuation) {
+    let prevTrackBeforeCompaction = null;
+
+    if (workingTrack && !isToolLoopContinuation) {
       let commonAnchors = 0;
-      const maxCheck = Math.min(workingTape.anchorCheckpoints.length, userAnchors.length);
+      const maxCheck = Math.min(workingTrack.anchorCheckpoints.length, userAnchors.length);
       while (
         commonAnchors < maxCheck &&
-        workingTape.anchorCheckpoints[commonAnchors].fp === userAnchors[commonAnchors].fp
+        workingTrack.anchorCheckpoints[commonAnchors].fp === userAnchors[commonAnchors].fp
       ) {
         commonAnchors++;
       }
 
-      if (commonAnchors < workingTape.anchorCheckpoints.length) {
-        pendingStats.isRewind = true;
-        if (commonAnchors === 0) {
-          workingTape = null;
+      if (commonAnchors < workingTrack.anchorCheckpoints.length) {
+        const divergedIncoming = userAnchors[commonAnchors]?.raw;
+        const isCompaction = Boolean(divergedIncoming && isContextCheckpointMessage(divergedIncoming));
+        if (isCompaction) {
+          pendingStats.isCompactionReanchor = true;
+          prevTrackBeforeCompaction = workingTrack;
+          if (
+            prevTrackBeforeCompaction?.frozenControls?.toolsFp &&
+            prevTrackBeforeCompaction.frozenControls.toolsFp !== incomingToolsFp
+          ) {
+            pendingStats.isToolModeSwitch = true;
+          }
+          workingTrack = null;
+          stagedSession.modelTracks.clear();
+          stagedSession.canonicalCompletedByAnchor.clear();
         } else {
-          const cp = workingTape.anchorCheckpoints[commonAnchors - 1];
-          if (!cp || !cp.committedEndIndex || cp.committedEndIndex <= 0) {
-            workingTape = null;
+          pendingStats.isRewind = true;
+          const targetCp = commonAnchors > 0 ? workingTrack.anchorCheckpoints[commonAnchors - 1] : null;
+          if (!targetCp || targetCp.committedEndIndex === 0) {
+            workingTrack = null;
+            stagedSession.modelTracks.delete(requestedModel);
           } else {
-            workingTape.committedMessages = workingTape.committedMessages.slice(0, cp.committedEndIndex);
-            const snapCount =
-              Number.isInteger(cp.snapshotAnchorCount) && cp.snapshotAnchorCount >= 0
-                ? cp.snapshotAnchorCount
-                : commonAnchors;
-            workingTape.anchorCheckpoints = workingTape.anchorCheckpoints.slice(0, snapCount);
+            workingTrack.committedMessages = workingTrack.committedMessages.slice(0, targetCp.committedEndIndex);
+            const keptCheckpoints = workingTrack.anchorCheckpoints.slice(0, commonAnchors);
+            while (
+              keptCheckpoints.length > 0 &&
+              keptCheckpoints[keptCheckpoints.length - 1].foldedIntoNext
+            ) {
+              keptCheckpoints.pop();
+            }
+            workingTrack.anchorCheckpoints = keptCheckpoints;
           }
         }
       }
+
+      if (
+        workingTrack &&
+        workingTrack.committedMessages.length > 0 &&
+        workingTrack.frozenControls?.toolsFp &&
+        workingTrack.frozenControls.toolsFp !== incomingToolsFp
+      ) {
+        pendingStats.isToolModeSwitch = true;
+        stagedSession.modelTracks.delete(requestedModel);
+        workingTrack = null;
+      }
     }
 
-    if (!workingTape) {
-      pendingStats.isNewTape = true;
-      const prependBoundaryIdx = findOneRingPrependBoundary(msgs);
+    if (!workingTrack) {
+      const lastCheckpointIdxForScope = findLastContextCheckpointIndex(msgs);
+      const convStartIdx = findOneRingPrependBoundary(msgs, committedPostCheckpointAnchorFps);
       const oneRingPrependMsgs = [];
       const topicScopedMsgs = [];
       for (let i = 0; i < msgs.length; i++) {
         const m = msgs[i];
         if (!m) continue;
+        const isBeforePrependBoundary =
+          (lastCheckpointIdxForScope > 0 && i < lastCheckpointIdxForScope) ||
+          (convStartIdx > 0 && i < convStartIdx && i !== lastCheckpointIdxForScope);
         if (
-          prependBoundaryIdx > 0 &&
-          i < prependBoundaryIdx &&
+          isBeforePrependBoundary &&
           m.role !== 'system' &&
           m.role !== 'developer' &&
-          !isContextCheckpointMessage(m) &&
           !isTransientTrayMessage(m) &&
+          !isEphemeralReminderMessage(m) &&
           !isTransientOneRingNotice(m)
         ) {
           oneRingPrependMsgs.push(m);
@@ -930,35 +3320,67 @@ export class AgyChainGuard {
         }
         topicScopedMsgs.push(m);
       }
-      const oneRingTranscript = formatTranscriptMessages(oneRingPrependMsgs);
-      const oneRingHandoffBlock = oneRingTranscript
-        ? '<onering_prior_context>\n' + oneRingTranscript + '\n</onering_prior_context>'
-        : '';
+      const oneRingHandoffBlock =
+        oneRingPrependMsgs.length > 0
+          ? `<onering_prior_context>\n${oneRingPrependMsgs
+              .map((m) => `[${String(m.role).toUpperCase()}]: ${extractTextFromContent(m.content)}`)
+              .join('\n---\n')}\n</onering_prior_context>`
+          : '';
       if (oneRingPrependMsgs.length > 0) {
         pendingStats.oneRingPrependsFolded = oneRingPrependMsgs.length;
       }
 
-      const hasPriorHistory = topicScopedMsgs.some(
-        (m) =>
-          m &&
-          (m.role === 'assistant' ||
-            m.role === 'tool' ||
-            isBackendTextToolPayloadUser(m) ||
-            isFrontendToolSummaryUser(m))
-      );
-      const siblingModelExists = this.hasSiblingModelTape(
-        baseTopicScope,
-        body.model,
-        currentCompactionEpoch
-      );
-      const shouldBootstrapFresh =
-        hasPriorHistory && (this.midTopicPolicy === 'bootstrap_fresh_context' || siblingModelExists);
+      if (pendingStats.isCompactionReanchor) {
+        if (
+          this.softLineageCompaction &&
+          prevTrackBeforeCompaction &&
+          !isModelSwitch &&
+          !pendingStats.isToolModeSwitch &&
+          !isToolLoopContinuation
+        ) {
+          const softPlan = this.tryBuildSoftLineageCompactionPlan({
+            requestedModel,
+            prevTrack: prevTrackBeforeCompaction,
+            topicScopedMsgs,
+            userAnchors,
+            oneRingHandoffBlock,
+            currentSysJoined,
+            latestTrayText,
+            latestReminderBlock,
+            latestOneRingNotice,
+            pendingStats,
+          });
+          if (softPlan.ok) {
+            pendingStats.isSoftLineageCompactionGrafted = true;
+            pendingStats.bareReasoningStripped = softPlan.bareReasoningStrippedCount;
+            return {
+              topicKey,
+              requestedModel,
+              stagedSession,
+              stagedTrack: softPlan.graftedTrack,
+              pendingStats,
+              userAnchors,
+              foldedAllPriorAnchors: userAnchors.length > 1,
+              foldedBridgeAnchorCount: 0,
+              preTurnCommittedLen: 0,
+              isToolLoopContinuation: false,
+              doNotCommit: false,
+              outboundBody: this.buildOutboundBody(body, softPlan.graftedTrack, softPlan.outboundMessages),
+            };
+          }
+          pendingStats.isSoftLineageColdFallback = true;
+          pendingStats.softLineageFallbackReason = softPlan.reason;
+        } else {
+          pendingStats.isSoftLineageColdFallback = true;
+          pendingStats.softLineageFallbackReason = 'compaction_cold_policy';
+        }
+      }
 
-      workingTape = {
-        topicKey,
-        baseTopicScope,
-        compactionEpochFp: currentCompactionEpoch,
-        frozenModel: body.model,
+      const hasPriorHistory = topicScopedMsgs.some(
+        (m) => m && (m.role === 'assistant' || m.role === 'tool')
+      );
+      workingTrack = {
+        model: requestedModel,
         frozenSystemMessages: incomingSysMsgs,
         frozenSystemJoined: currentSysJoined,
         frozenControls: {
@@ -967,23 +3389,37 @@ export class AgyChainGuard {
           reasoning_effort: body.reasoning_effort,
           tools: body.tools ? structuredClone(body.tools) : undefined,
           tool_choice: body.tool_choice ? structuredClone(body.tool_choice) : undefined,
+          toolsFp: incomingToolsFp,
         },
+        turnSeq: 1,
         seenTrayHashes: new Set(),
+        seenRagMeta: new Map(),
         seenSysHashes: new Set(),
+        seenDshDerivedHashes: new Set(),
+        signedToolCallsById: new Map(this.globalSignedToolCallsById),
+        signedToolCallsByCallSig: new Map(this.globalSignedToolCallsByCallSig),
         committedMessages: [],
         anchorCheckpoints: [],
-        updatedAt: Date.now(),
+        lastCommittedAt: 0,
+        lastStraviaEpoch: null,
       };
+      recordDshDerivedHashes(topicScopedMsgs, workingTrack.seenDshDerivedHashes);
 
       const outboundMessages = [];
-      if (workingTape.frozenSystemMessages.length > 0) {
-        outboundMessages.push(...structuredClone(workingTape.frozenSystemMessages));
+      if (workingTrack.frozenSystemMessages.length > 0) {
+        outboundMessages.push(...structuredClone(workingTrack.frozenSystemMessages));
       }
 
+      const shouldBootstrapFresh =
+        (hasPriorHistory || pendingStats.isSoftLineageColdFallback) &&
+        !isToolLoopContinuation &&
+        (isModelSwitch ||
+          pendingStats.isToolModeSwitch ||
+          pendingStats.isCompactionReanchor ||
+          this.midTopicPolicy === 'bootstrap_fresh_context');
       if (shouldBootstrapFresh) {
-        pendingStats.isMidTopicBootstrap = true;
-        if (siblingModelExists) {
-          pendingStats.isCrossModelHandoff = true;
+        if (!isModelSwitch && !pendingStats.isToolModeSwitch && !pendingStats.isCompactionReanchor) {
+          pendingStats.isMidTopicBootstrap = true;
         }
         const nonSysDurable = topicScopedMsgs.filter(
           (m) =>
@@ -991,44 +3427,47 @@ export class AgyChainGuard {
             m.role !== 'system' &&
             m.role !== 'developer' &&
             !isTransientTrayMessage(m) &&
-            !isTransientOneRingNotice(m)
+            !isEphemeralReminderMessage(m) &&
+            !isTransientOneRingNotice(m) &&
+            !isDshRetiredPlaceholder(m)
         );
-        const lastItem = nonSysDurable[nonSysDurable.length - 1];
-        const lastIsDirectUserPrompt =
-          Boolean(lastItem) &&
-          lastItem.role === 'user' &&
-          !isBackendTextToolPayloadUser(lastItem) &&
-          !isFrontendToolSummaryUser(lastItem) &&
-          !isNativeToolMediaAttachmentUser(lastItem);
-
-        const rawPriorMsgs = lastIsDirectUserPrompt ? nonSysDurable.slice(0, -1) : nonSysDurable;
-        const priorMsgs = rawPriorMsgs.filter((m) => {
-          if (isPureErrorAssistantMessage(m)) {
-            pendingStats.errorBubblesFiltered++;
-            return false;
-          }
-          return true;
-        });
-        const transcript = formatTranscriptMessages(priorMsgs);
-        const trayBlock = extractNovelTrayDelta(latestTrayText, workingTape.seenTrayHashes);
+        const trailingCont = findTrailingEphemeralContinuation(topicScopedMsgs);
+        const transcript = formatHandoffTranscript(nonSysDurable.slice(0, -1), pendingStats);
+        const trayMetrics = { diaryEntriesDeduped: 0, distantRecallsWoken: 0, notFoundEchoesFiltered: 0, plainBlocksDeduped: 0, charsSaved: 0 };
+        const trayBlock = extractNovelTrayDelta(
+          latestTrayText,
+          workingTrack.seenTrayHashes,
+          trayMetrics,
+          { turnSeq: workingTrack.turnSeq, seenRagMeta: workingTrack.seenRagMeta }
+        );
         if (trayBlock) pendingStats.hasTrayDelta = true;
+        pendingStats.trayDiaryEntriesDeduped += trayMetrics.diaryEntriesDeduped;
+        pendingStats.trayDistantRecallsWoken += trayMetrics.distantRecallsWoken;
+        pendingStats.trayNotFoundEchoesFiltered += trayMetrics.notFoundEchoesFiltered;
+        pendingStats.trayCharsSaved += trayMetrics.charsSaved;
 
-        const activeUserRaw = lastIsDirectUserPrompt
-          ? structuredClone(lastItem)
-          : { role: 'user', content: '请基于以上上下文与工具执行记录继续回复。' };
-        if (lastIsDirectUserPrompt && isEphemeralContinuationPrompt(lastItem)) {
+        let lastUserRaw;
+        if (trailingCont) {
           pendingStats.isFlowlockContinuation = true;
+          lastUserRaw = trailingCont;
+        } else if (userAnchors[userAnchors.length - 1]?.raw) {
+          lastUserRaw = structuredClone(userAnchors[userAnchors.length - 1].raw);
+        } else {
+          lastUserRaw = { role: 'user', content: '' };
         }
         const handoffPrefix = [
           oneRingHandoffBlock,
-          transcript ? '<prior_context_handoff>\n' + transcript + '\n</prior_context_handoff>' : '',
+          transcript ? `<prior_context_handoff>\n${transcript}\n</prior_context_handoff>` : '',
           trayBlock,
+          latestReminderBlock,
           latestOneRingNotice,
-        ].filter(Boolean).join('\n\n');
-        prependTextToUserMessage(activeUserRaw, handoffPrefix);
-        outboundMessages.push(activeUserRaw);
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+        prependTextToUserMessage(lastUserRaw, handoffPrefix);
+        outboundMessages.push(lastUserRaw);
       } else {
-        if (hasPriorHistory) {
+        if (hasPriorHistory && !isModelSwitch && !pendingStats.isCompactionReanchor) {
           pendingStats.isMidTopicWarn = true;
         }
         const nonSysNoTray = topicScopedMsgs.filter(
@@ -1037,192 +3476,258 @@ export class AgyChainGuard {
             m.role !== 'system' &&
             m.role !== 'developer' &&
             !isTransientTrayMessage(m) &&
-            !isTransientOneRingNotice(m)
+            !isEphemeralReminderMessage(m) &&
+            !isTransientOneRingNotice(m) &&
+            !isDshRetiredPlaceholder(m)
         );
-        const trayBlock = extractNovelTrayDelta(latestTrayText, workingTape.seenTrayHashes);
+        const sanitizedHistory = sanitizeMessagesForTargetModel(nonSysNoTray, requestedModel, {
+          stripSignatures: isModelSwitch || hasPriorHistory,
+          stripCrossModelReasoning: isModelSwitch,
+          signedToolCallsById: workingTrack.signedToolCallsById,
+          signedToolCallsByCallSig: workingTrack.signedToolCallsByCallSig,
+        });
+        const trayMetrics = { diaryEntriesDeduped: 0, distantRecallsWoken: 0, notFoundEchoesFiltered: 0, plainBlocksDeduped: 0, charsSaved: 0 };
+        const trayBlock = extractNovelTrayDelta(
+          latestTrayText,
+          workingTrack.seenTrayHashes,
+          trayMetrics,
+          { turnSeq: workingTrack.turnSeq, seenRagMeta: workingTrack.seenRagMeta }
+        );
         if (trayBlock) pendingStats.hasTrayDelta = true;
-        const prefixAdditions = [oneRingHandoffBlock, trayBlock, latestOneRingNotice].filter(Boolean).join('\n\n');
+        pendingStats.trayDiaryEntriesDeduped += trayMetrics.diaryEntriesDeduped;
+        pendingStats.trayDistantRecallsWoken += trayMetrics.distantRecallsWoken;
+        pendingStats.trayNotFoundEchoesFiltered += trayMetrics.notFoundEchoesFiltered;
+        pendingStats.trayCharsSaved += trayMetrics.charsSaved;
+        const latestTurnAdditions = [trayBlock, latestReminderBlock, latestOneRingNotice].filter(Boolean).join('\n\n');
 
-        const cloned = structuredClone(nonSysNoTray);
-        if (cloned.length > 0 && prefixAdditions) {
-          let targetIdx = cloned.findIndex(
-            (m) => m.role === 'user' && !isContextCheckpointMessage(m) && !isBackendTextToolPayloadUser(m)
-          );
-          if (targetIdx === -1) targetIdx = cloned.findIndex((m) => m.role === 'user');
-          if (targetIdx !== -1) {
-            prependTextToUserMessage(cloned[targetIdx], prefixAdditions);
+        const archiveBlocksCount = sanitizedHistory.filter(isArchivedToolExecutionUser).length;
+        if (archiveBlocksCount > 0) {
+          pendingStats.degradedToolArchives = archiveBlocksCount;
+        }
+        if (sanitizedHistory.length > 0 && (oneRingHandoffBlock || latestTurnAdditions)) {
+          const isPrimaryUserMsg = (m) =>
+            m.role === 'user' &&
+            !isContextCheckpointMessage(m) &&
+            !isBackendTextToolPayloadUser(m) &&
+            !isNativeToolMediaAttachmentUser(m) &&
+            !isArchivedToolExecutionUser(m);
+
+          let firstUserIdx = sanitizedHistory.findIndex(isPrimaryUserMsg);
+          if (firstUserIdx === -1) firstUserIdx = sanitizedHistory.findIndex((m) => m.role === 'user');
+
+          let lastUserIdx = -1;
+          for (let i = sanitizedHistory.length - 1; i >= 0; i--) {
+            if (isPrimaryUserMsg(sanitizedHistory[i])) {
+              lastUserIdx = i;
+              break;
+            }
+          }
+          if (lastUserIdx === -1) {
+            for (let i = sanitizedHistory.length - 1; i >= 0; i--) {
+              if (sanitizedHistory[i].role === 'user') {
+                lastUserIdx = i;
+                break;
+              }
+            }
+          }
+
+          if (oneRingHandoffBlock && latestTurnAdditions && firstUserIdx !== -1 && firstUserIdx === lastUserIdx) {
+            prependTextToUserMessage(
+              sanitizedHistory[firstUserIdx],
+              `${oneRingHandoffBlock}\n\n${latestTurnAdditions}`
+            );
+          } else {
+            if (oneRingHandoffBlock && firstUserIdx !== -1) {
+              prependTextToUserMessage(sanitizedHistory[firstUserIdx], oneRingHandoffBlock);
+            }
+            if (latestTurnAdditions && lastUserIdx !== -1) {
+              prependTextToUserMessage(sanitizedHistory[lastUserIdx], latestTurnAdditions);
+            }
           }
         }
-        outboundMessages.push(...cloned);
+        outboundMessages.push(...sanitizedHistory);
       }
 
       return {
         topicKey,
-        stagedTape: workingTape,
+        requestedModel,
+        stagedSession,
+        stagedTrack: workingTrack,
         pendingStats,
         userAnchors,
+        foldedAllPriorAnchors: shouldBootstrapFresh,
+        foldedBridgeAnchorCount: 0,
         preTurnCommittedLen: 0,
-        preTurnAnchorCount: 0,
-        isToolLoopContinuation: false,
-        outboundBody: this.buildOutboundBody(body, workingTape, outboundMessages),
+        isToolLoopContinuation,
+        doNotCommit: false,
+        outboundBody: this.buildOutboundBody(body, workingTrack, outboundMessages),
       };
     }
-
-    const preTurnCommittedLen = workingTape.committedMessages.length;
-    const preTurnAnchorCount = workingTape.anchorCheckpoints.length;
 
     if (isToolLoopContinuation) {
-      const outboundMessages = [...structuredClone(workingTape.committedMessages), ...trailingTools];
+      for (const m of trailingTools) {
+        if (isDshDerivedStateMessage(m)) {
+          const txt = extractTextFromContent(m.content).trim();
+          if (txt) workingTrack.seenDshDerivedHashes.add(sha16(txt));
+        }
+      }
+      const tailAssistant = workingTrack.committedMessages[workingTrack.committedMessages.length - 1];
+      const expectedNativeIds = new Set(
+        Array.isArray(tailAssistant?.tool_calls)
+          ? tailAssistant.tool_calls.map((tc) => tc?.id).filter(Boolean)
+          : []
+      );
+      const adaptedTrailing = [];
+      for (const tm of trailingTools) {
+        if (tm.role === 'tool' && !expectedNativeIds.has(tm.tool_call_id)) {
+          adaptedTrailing.push({
+            role: 'user',
+            content: [
+              ARCHIVED_TOOL_LOG_OPEN_TAG,
+              '(系统归档说明：以下为已完成工具返回记录，后续若需调用工具请直接使用原生 function calling 接口。)',
+              `- 已完成工具返回: id=${tm.tool_call_id || 'tool'}\n  返回结果:\n${extractTextFromContent(tm.content)}`,
+              ARCHIVED_TOOL_LOG_CLOSE_TAG,
+            ].join('\n'),
+          });
+        } else {
+          adaptedTrailing.push(tm);
+        }
+      }
+      const outboundMessages = [...structuredClone(workingTrack.committedMessages), ...adaptedTrailing];
       return {
         topicKey,
-        stagedTape: workingTape,
+        requestedModel,
+        stagedSession,
+        stagedTrack: workingTrack,
         pendingStats,
         userAnchors,
-        preTurnCommittedLen,
-        preTurnAnchorCount,
         isToolLoopContinuation: true,
-        outboundBody: this.buildOutboundBody(body, workingTape, outboundMessages),
+        doNotCommit: false,
+        outboundBody: this.buildOutboundBody(body, workingTrack, outboundMessages),
       };
     }
 
-    const newAnchors = userAnchors.slice(preTurnAnchorCount);
-    const sysDiff = computeSystemDiff(workingTape.frozenSystemJoined, currentSysJoined, workingTape.seenSysHashes);
-    const trayDelta = extractNovelTrayDelta(latestTrayText, workingTape.seenTrayHashes);
-    if (trayDelta) pendingStats.hasTrayDelta = true;
-
-    const trailingContinuationInfo = findTrailingEphemeralContinuationWithIndex(msgs);
-
-    const extraMsgsAfterLastAnchor = [];
-    if (preTurnAnchorCount > 0 && userAnchors.length >= preTurnAnchorCount) {
-      const lastAnchorCp = workingTape.anchorCheckpoints[preTurnAnchorCount - 1];
-      const expectedAsstCount = lastAnchorCp?.lastTurnAsstCount ?? 1;
-      const segStart = (userAnchors[preTurnAnchorCount - 1]?.msgIndex ?? -1) + 1;
-      const segEnd =
-        userAnchors.length > preTurnAnchorCount
-          ? userAnchors[preTurnAnchorCount].msgIndex
-          : trailingContinuationInfo
-          ? trailingContinuationInfo.msgIndex
-          : msgs.length;
-
-      let asstSeen = 0;
-      let collectingExtra = false;
-      for (let k = segStart; k < segEnd; k++) {
-        const m = msgs[k];
-        if (!m || m.role === 'system' || m.role === 'developer') continue;
-        if (isTransientTrayMessage(m) || isTransientOneRingNotice(m)) continue;
-        if (!collectingExtra) {
-          if (m.role === 'assistant') {
-            if (isAbortedOrErrorAssistantMessage(m)) {
-              pendingStats.errorBubblesFiltered++;
-              continue;
-            }
-            asstSeen++;
-            if (asstSeen > expectedAsstCount) {
-              collectingExtra = true;
-              extraMsgsAfterLastAnchor.push(m);
-            }
-          }
-        } else {
-          if (isPureErrorAssistantMessage(m)) {
-            pendingStats.errorBubblesFiltered++;
-            continue;
-          }
-          extraMsgsAfterLastAnchor.push(m);
+    workingTrack.turnSeq = (workingTrack.turnSeq || 0) + 1;
+    const preTurnCommittedLen = workingTrack.committedMessages.length;
+    const prevAnchorCount = workingTrack.anchorCheckpoints.length;
+    const newAnchors = userAnchors.slice(prevAnchorCount);
+    if (prevAnchorCount > 0 && newAnchors.length > 0) {
+      const prevAnchorIdx = userAnchors[prevAnchorCount - 1]?.msgIndex ?? -1;
+      const nextAnchorIdx = newAnchors[0].msgIndex;
+      for (let k = prevAnchorIdx + 1; k < nextAnchorIdx; k++) {
+        if (isPureErrorAssistantMessage(msgs[k])) {
+          pendingStats.errorBubblesFiltered++;
         }
       }
     }
+    const sysDiff = computeSystemDiff(
+      workingTrack.frozenSystemJoined,
+      currentSysJoined,
+      workingTrack.seenSysHashes
+    );
+    const trayMetrics = { diaryEntriesDeduped: 0, distantRecallsWoken: 0, notFoundEchoesFiltered: 0, plainBlocksDeduped: 0, charsSaved: 0 };
+    const trayDelta = extractNovelTrayDelta(
+      latestTrayText,
+      workingTrack.seenTrayHashes,
+      trayMetrics,
+      { turnSeq: workingTrack.turnSeq, seenRagMeta: workingTrack.seenRagMeta }
+    );
+    if (trayDelta) pendingStats.hasTrayDelta = true;
+    pendingStats.trayDiaryEntriesDeduped += trayMetrics.diaryEntriesDeduped;
+    pendingStats.trayDistantRecallsWoken += trayMetrics.distantRecallsWoken;
+    pendingStats.trayNotFoundEchoesFiltered += trayMetrics.notFoundEchoesFiltered;
+    pendingStats.trayCharsSaved += trayMetrics.charsSaved;
 
-    let crossModelSyncBlock = '';
-    let deltaUserMessages;
+    const trailingContinuation = findTrailingEphemeralContinuation(msgs);
+    let crossModelHandoffBlock = '';
+    let foldedBridgeAnchorCount = 0;
 
-    if (newAnchors.length > 0) {
-      const lastUserAnchor = userAnchors[userAnchors.length - 1];
-      const hasAsstAfterLastUserAnchor =
-        Boolean(trailingContinuationInfo) &&
-        msgs
-          .slice(lastUserAnchor.msgIndex + 1, trailingContinuationInfo.msgIndex)
-          .some(
-            (m) =>
-              m &&
-              (m.role === 'assistant' ||
-                m.role === 'tool' ||
-                isBackendTextToolPayloadUser(m) ||
-                isFrontendToolSummaryUser(m))
-          );
-
-      const gapEndIdx = hasAsstAfterLastUserAnchor
-        ? trailingContinuationInfo.msgIndex
-        : lastUserAnchor.msgIndex;
-      const gapRaw = msgs.slice(userAnchors[preTurnAnchorCount].msgIndex, gapEndIdx);
-      const gapDurable = gapRaw.filter((m) => {
-        if (!m || m.role === 'system' || m.role === 'developer') return false;
-        if (isTransientTrayMessage(m) || isTransientOneRingNotice(m)) return false;
-        if (isPureErrorAssistantMessage(m)) {
-          pendingStats.errorBubblesFiltered++;
-          return false;
-        }
-        return true;
-      });
-
-      const gapHasForeignTurn =
-        extraMsgsAfterLastAnchor.length > 0 ||
-        gapDurable.some(
+    if (newAnchors.length > 1) {
+      const bridgeStartMsgIdx = newAnchors[0].msgIndex;
+      const bridgeEndMsgIdx = newAnchors[newAnchors.length - 1].msgIndex;
+      const rawBridgeSlice = msgs
+        .slice(bridgeStartMsgIdx, bridgeEndMsgIdx)
+        .filter(
           (m) =>
-            m.role === 'assistant' ||
-            m.role === 'tool' ||
-            isBackendTextToolPayloadUser(m) ||
-            isFrontendToolSummaryUser(m)
+            m &&
+            m.role !== 'system' &&
+            m.role !== 'developer' &&
+            !isTransientTrayMessage(m) &&
+            !isEphemeralReminderMessage(m) &&
+            !isTransientOneRingNotice(m) &&
+            !isDshRetiredPlaceholder(m)
         );
-
-      if (gapHasForeignTurn) {
-        const allToSync = [...extraMsgsAfterLastAnchor, ...gapDurable];
-        const syncTranscript = formatTranscriptMessages(allToSync);
-        if (syncTranscript) {
-          crossModelSyncBlock = '<cross_model_turn_sync>\n' + syncTranscript + '\n</cross_model_turn_sync>';
-          pendingStats.isCrossModelSync = true;
-          pendingStats.crossModelSyncedMessages = allToSync.length;
-        }
-        if (hasAsstAfterLastUserAnchor) {
-          pendingStats.isFlowlockContinuation = true;
-          deltaUserMessages = [trailingContinuationInfo.msg];
-        } else {
-          deltaUserMessages = [structuredClone(lastUserAnchor.raw)];
-          if (trailingContinuationInfo) {
-            pendingStats.isFlowlockContinuation = true;
-            deltaUserMessages.push(trailingContinuationInfo.msg);
+      const hasAssistantInSlice = rawBridgeSlice.some((m) => m.role === 'assistant');
+      let bridgeTranscript = '';
+      if (hasAssistantInSlice) {
+        recordDshDerivedHashes(rawBridgeSlice, workingTrack.seenDshDerivedHashes);
+        bridgeTranscript = formatHandoffTranscript(rawBridgeSlice, pendingStats);
+      } else {
+        const syntheticSlice = [];
+        for (let idx = 0; idx < newAnchors.length - 1; idx++) {
+          const a = newAnchors[idx];
+          syntheticSlice.push(structuredClone(a.raw));
+          const savedCanonical = stagedSession.canonicalCompletedByAnchor.get(a.fp);
+          if (savedCanonical?.assistantMsg) {
+            syntheticSlice.push(structuredClone(savedCanonical.assistantMsg));
           }
         }
-      } else {
-        deltaUserMessages = newAnchors.map((a) => structuredClone(a.raw));
-        if (trailingContinuationInfo) {
-          pendingStats.isFlowlockContinuation = true;
-          deltaUserMessages.push(trailingContinuationInfo.msg);
-        }
+        bridgeTranscript = formatHandoffTranscript(syntheticSlice, pendingStats);
       }
-    } else if (trailingContinuationInfo) {
-      if (extraMsgsAfterLastAnchor.length > 0) {
-        const syncTranscript = formatTranscriptMessages(extraMsgsAfterLastAnchor);
-        if (syncTranscript) {
-          crossModelSyncBlock = '<cross_model_turn_sync>\n' + syncTranscript + '\n</cross_model_turn_sync>';
-          pendingStats.isCrossModelSync = true;
-          pendingStats.crossModelSyncedMessages = extraMsgsAfterLastAnchor.length;
-        }
+      if (bridgeTranscript) {
+        crossModelHandoffBlock = `<prior_context_handoff>\n${bridgeTranscript}\n</prior_context_handoff>`;
+        foldedBridgeAnchorCount = newAnchors.length - 1;
       }
+    }
+
+    const novelDshDerived = collectNovelDshDerivedMessages(
+      msgs,
+      0,
+      msgs.length,
+      workingTrack.seenDshDerivedHashes
+    );
+
+    let deltaUserMessages;
+    if (newAnchors.length > 0) {
+      const tailUserRaw =
+        foldedBridgeAnchorCount > 0
+          ? [structuredClone(newAnchors[newAnchors.length - 1].raw)]
+          : newAnchors.map((a) => structuredClone(a.raw));
+      deltaUserMessages = [...novelDshDerived, ...tailUserRaw];
+      if (trailingContinuation) {
+        pendingStats.isFlowlockContinuation = true;
+        deltaUserMessages.push(trailingContinuation);
+      }
+    } else if (trailingContinuation) {
       pendingStats.isFlowlockContinuation = true;
-      deltaUserMessages = [trailingContinuationInfo.msg];
+      deltaUserMessages = [...novelDshDerived, trailingContinuation];
     } else {
-      const fallbackLast = msgs[msgs.length - 1];
+      const fallbackLast = [...msgs]
+        .reverse()
+        .find(
+          (m) =>
+            m &&
+            !isEphemeralReminderMessage(m) &&
+            !isTransientTrayMessage(m) &&
+            !isTransientOneRingNotice(m)
+        );
       deltaUserMessages = fallbackLast
-        ? [structuredClone(fallbackLast)]
+        ? [...novelDshDerived, structuredClone(fallbackLast)]
         : [{ role: 'user', content: '' }];
     }
 
-    const danglingClosures = buildSyntheticDanglingToolClosures(workingTape.committedMessages);
+    const danglingClosures = buildSyntheticDanglingToolClosures(workingTrack.committedMessages);
     if (danglingClosures.length > 0) {
       pendingStats.danglingToolsClosed = danglingClosures.length;
     }
 
-    const prefixAdditions = [sysDiff, trayDelta, crossModelSyncBlock, latestOneRingNotice]
+    const prefixAdditions = [
+      crossModelHandoffBlock,
+      sysDiff,
+      trayDelta,
+      latestReminderBlock,
+      latestOneRingNotice,
+    ]
       .filter(Boolean)
       .join('\n\n');
     if (prefixAdditions && deltaUserMessages.length > 0) {
@@ -1230,63 +3735,120 @@ export class AgyChainGuard {
     }
 
     const outboundMessages = [
-      ...structuredClone(workingTape.committedMessages),
+      ...structuredClone(workingTrack.committedMessages),
       ...danglingClosures,
       ...deltaUserMessages,
     ];
     return {
       topicKey,
-      stagedTape: workingTape,
+      requestedModel,
+      stagedSession,
+      stagedTrack: workingTrack,
       pendingStats,
       userAnchors,
+      foldedAllPriorAnchors: false,
+      foldedBridgeAnchorCount,
       preTurnCommittedLen,
-      preTurnAnchorCount,
       isToolLoopContinuation: false,
-      outboundBody: this.buildOutboundBody(body, workingTape, outboundMessages),
+      doNotCommit: false,
+      outboundBody: this.buildOutboundBody(body, workingTrack, outboundMessages),
     };
   }
 
-  buildOutboundBody(incomingBody, tape, outboundMessages) {
+  buildOutboundBody(incomingBody, track, outboundMessages) {
     const out = {
       ...incomingBody,
-      model: tape.frozenModel,
+      model: track.model,
       messages: outboundMessages,
     };
-    if (tape.frozenControls.temperature !== undefined) out.temperature = tape.frozenControls.temperature;
-    else delete out.temperature;
-    if (tape.frozenControls.top_p !== undefined) out.top_p = tape.frozenControls.top_p;
-    else delete out.top_p;
-    if (tape.frozenControls.reasoning_effort !== undefined) out.reasoning_effort = tape.frozenControls.reasoning_effort;
-    else delete out.reasoning_effort;
-    if (tape.frozenControls.tools !== undefined) out.tools = structuredClone(tape.frozenControls.tools);
-    else delete out.tools;
-    if (tape.frozenControls.tool_choice !== undefined) out.tool_choice = structuredClone(tape.frozenControls.tool_choice);
-    else delete out.tool_choice;
+    const hasFrozen = Boolean(track && track.frozenControls);
+    const effectiveTools = hasFrozen
+      ? track.frozenControls.tools
+      : incomingBody.tools;
+    const effectiveToolChoice = hasFrozen
+      ? track.frozenControls.tool_choice
+      : incomingBody.tool_choice;
+
+    if (hasFrozen) {
+      if (track.frozenControls.temperature !== undefined) {
+        out.temperature = track.frozenControls.temperature;
+      } else {
+        delete out.temperature;
+      }
+      if (track.frozenControls.top_p !== undefined) {
+        out.top_p = track.frozenControls.top_p;
+      } else {
+        delete out.top_p;
+      }
+      if (track.frozenControls.reasoning_effort !== undefined) {
+        out.reasoning_effort = track.frozenControls.reasoning_effort;
+      } else {
+        delete out.reasoning_effort;
+      }
+    } else {
+      if (incomingBody.temperature !== undefined) out.temperature = incomingBody.temperature;
+      else delete out.temperature;
+
+      if (incomingBody.top_p !== undefined) out.top_p = incomingBody.top_p;
+      else delete out.top_p;
+
+      if (incomingBody.reasoning_effort !== undefined) {
+        out.reasoning_effort = incomingBody.reasoning_effort;
+      } else {
+        delete out.reasoning_effort;
+      }
+    }
+
+    if (effectiveTools !== undefined) {
+      out.tools = structuredClone(effectiveTools);
+    } else {
+      delete out.tools;
+    }
+
+    if (effectiveToolChoice !== undefined) {
+      out.tool_choice = structuredClone(effectiveToolChoice);
+    } else {
+      delete out.tool_choice;
+    }
+
     return out;
   }
 
   commitCompletedTurn(plan, assistantMsg) {
-    const {
-      topicKey,
-      stagedTape,
-      pendingStats,
-      userAnchors,
-      preTurnCommittedLen = 0,
-      preTurnAnchorCount = 0,
-      outboundBody,
-    } = plan;
+    if (!plan || plan.doNotCommit) {
+      this.stats.auxiliaryCompactionsBypassed++;
+      return;
+    }
+    const { topicKey, requestedModel, stagedSession, stagedTrack, pendingStats, userAnchors, outboundBody } = plan;
 
     if (pendingStats.isNewTape) this.stats.tapesCreated++;
-    if (pendingStats.isCompactionReset) this.stats.compactionResets++;
     if (pendingStats.isRewind) this.stats.rewindsDetected++;
-    if (pendingStats.isMidTopicBootstrap) this.stats.midTopicBootstrapped++;
-    if (pendingStats.isCrossModelHandoff) this.stats.crossModelHandoffs++;
-    if (pendingStats.isCrossModelSync) {
-      this.stats.crossModelSyncs++;
-      this.stats.crossModelSyncedMessages += pendingStats.crossModelSyncedMessages || 0;
+    if (pendingStats.isCompactionReanchor) this.stats.compactionsHandled++;
+    if (pendingStats.isSoftLineageCompactionGrafted) this.stats.softLineageCompactionsGrafted++;
+    if (pendingStats.isSoftLineageColdFallback) this.stats.softLineageColdFallbacks++;
+    if (pendingStats.bareReasoningStripped > 0) {
+      this.stats.softLineageBareReasoningStripped += pendingStats.bareReasoningStripped;
     }
+    if (pendingStats.isModelSwitch) this.stats.modelSwitchesHandled++;
+    if (pendingStats.isToolModeSwitch) this.stats.toolModeSwitchesHandled++;
+    if (pendingStats.isMidTopicBootstrap) this.stats.midTopicBootstrapped++;
     if (pendingStats.isMidTopicWarn) this.stats.midTopicWarnings++;
     if (pendingStats.hasTrayDelta) this.stats.trayDeltasCompacted++;
+    if (pendingStats.errorBubblesFiltered > 0) {
+      this.stats.errorBubblesFiltered += pendingStats.errorBubblesFiltered;
+    }
+    if (pendingStats.trayDiaryEntriesDeduped > 0) {
+      this.stats.trayDiaryEntriesDeduped += pendingStats.trayDiaryEntriesDeduped;
+    }
+    if (pendingStats.trayDistantRecallsWoken > 0) {
+      this.stats.trayDistantRecallsWoken += pendingStats.trayDistantRecallsWoken;
+    }
+    if (pendingStats.trayNotFoundEchoesFiltered > 0) {
+      this.stats.trayNotFoundEchoesFiltered += pendingStats.trayNotFoundEchoesFiltered;
+    }
+    if (pendingStats.trayCharsSaved > 0) {
+      this.stats.trayCharsSaved += pendingStats.trayCharsSaved;
+    }
     if (pendingStats.isFlowlockContinuation) this.stats.flowlockContinuations++;
     if (pendingStats.isMultimodalToolContinuation) this.stats.multimodalToolContinuations++;
     if (pendingStats.oneRingPrependsFolded > 0) {
@@ -1295,70 +3857,82 @@ export class AgyChainGuard {
     if (pendingStats.danglingToolsClosed > 0) {
       this.stats.silentToolsClosed += pendingStats.danglingToolsClosed;
     }
-    if (pendingStats.errorBubblesFiltered > 0) {
-      this.stats.errorBubblesFiltered += pendingStats.errorBubblesFiltered;
+    if (pendingStats.degradedToolArchives > 0) {
+      this.stats.degradedToolArchivesEmitted += pendingStats.degradedToolArchives;
     }
     this.stats.turnsCommitted++;
 
-    stagedTape.committedMessages = [...structuredClone(outboundBody.messages), structuredClone(assistantMsg)];
-    const postTurnCommittedLen = stagedTape.committedMessages.length;
-
-    if (userAnchors.length > 0) {
-      const prevCps = stagedTape.anchorCheckpoints;
-      const prevTailAsstCount =
-        preTurnAnchorCount > 0 ? prevCps[preTurnAnchorCount - 1]?.lastTurnAsstCount ?? 1 : 0;
-
-      stagedTape.anchorCheckpoints = userAnchors.map((a, idx) => {
-        if (pendingStats.isMidTopicBootstrap && idx < userAnchors.length - 1) {
-          return {
-            fp: a.fp,
-            committedEndIndex: 0,
-            snapshotAnchorCount: 0,
-            lastTurnAsstCount: 0,
-          };
+    if (Array.isArray(assistantMsg?.tool_calls)) {
+      for (const tc of assistantMsg.tool_calls) {
+        if (tc?.extra_content?.google?.thought_signature) {
+          const clonedSigned = structuredClone(tc);
+          if (tc.id) {
+            stagedTrack.signedToolCallsById.set(tc.id, clonedSigned);
+          }
+          if (stagedTrack.signedToolCallsByCallSig) {
+            stagedTrack.signedToolCallsByCallSig.set(computeToolCallSigKey(tc), clonedSigned);
+          }
+          this.rememberGlobalSignedToolCall(clonedSigned);
         }
-        if (idx < preTurnAnchorCount && idx < userAnchors.length - 1) {
-          return prevCps[idx];
-        }
-        if (idx < userAnchors.length - 1) {
-          return {
-            fp: a.fp,
-            committedEndIndex: preTurnCommittedLen,
-            snapshotAnchorCount: preTurnAnchorCount,
-            lastTurnAsstCount: prevTailAsstCount,
-          };
-        }
-        const continuingSameLastAnchor =
-          preTurnAnchorCount === userAnchors.length && preTurnAnchorCount > 0;
-        const nextAsstCount = continuingSameLastAnchor
-          ? (prevCps[idx]?.lastTurnAsstCount ?? 1) + 1
-          : 1;
-        return {
-          fp: a.fp,
-          committedEndIndex: postTurnCommittedLen,
-          snapshotAnchorCount: userAnchors.length,
-          lastTurnAsstCount: nextAsstCount,
-        };
-      });
-    }
-
-    if (stagedTape.compactionEpochFp) {
-      const staleEvicted = this.evictStaleCompactionEpochTapes(
-        stagedTape.baseTopicScope,
-        stagedTape.compactionEpochFp,
-        topicKey
-      );
-      if (staleEvicted > 0) {
-        this.stats.compactionSiblingTapesEvicted += staleEvicted;
       }
     }
-    this.touchTape(topicKey, stagedTape);
+
+    stagedTrack.committedMessages = [
+      ...structuredClone(outboundBody.messages),
+      structuredClone(assistantMsg),
+    ];
+    stagedTrack.lastCommittedAt = this._now();
+    stagedTrack.lastStraviaEpoch = this.probeStraviaEpoch();
+
+    const hasPendingTools = assistantHasPendingTools(assistantMsg);
+    if (userAnchors.length > 0) {
+      const prevCpLen = stagedTrack.anchorCheckpoints.length;
+      stagedTrack.anchorCheckpoints = userAnchors.map((a, idx) => {
+        if (plan.foldedAllPriorAnchors && idx < userAnchors.length - 1) {
+          return { fp: a.fp, committedEndIndex: 0, foldedIntoNext: true };
+        }
+        if (idx < prevCpLen && idx < userAnchors.length - 1) {
+          return stagedTrack.anchorCheckpoints[idx];
+        }
+        if (
+          plan.foldedBridgeAnchorCount > 0 &&
+          idx >= prevCpLen &&
+          idx < userAnchors.length - 1
+        ) {
+          return {
+            fp: a.fp,
+            committedEndIndex: plan.preTurnCommittedLen ?? 0,
+            foldedIntoNext: true,
+          };
+        }
+        return { fp: a.fp, committedEndIndex: stagedTrack.committedMessages.length };
+      });
+      const lastAnchor = userAnchors[userAnchors.length - 1];
+      if (!hasPendingTools && lastAnchor?.fp) {
+        stagedSession.canonicalCompletedByAnchor.set(lastAnchor.fp, {
+          model: requestedModel,
+          assistantMsg: stripCrossModelFieldsFromAssistant(assistantMsg, {
+            stripSignatures: true,
+            stripReasoning: true,
+          }),
+        });
+      }
+    }
+
+    stagedSession.activeModel = requestedModel;
+    stagedSession.modelTracks.set(requestedModel, stagedTrack);
+    stagedSession.committedMessages = structuredClone(stagedTrack.committedMessages);
+    stagedSession.anchorCheckpoints = structuredClone(stagedTrack.anchorCheckpoints);
+
+    this.touchTape(topicKey, stagedSession);
+    this.scheduleStateSnapshotSave();
   }
 
   recordAbortedOrFailedTurn() {
     this.stats.abortedOrFailedNotCommitted++;
   }
 }
+
 function readRequestBodyBounded(req, maxBytes) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -1422,6 +3996,339 @@ function buildPassthroughHeaders(reqHeaders) {
   return headers;
 }
 
+const UPSTREAM_HTTP_AGENT = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 256,
+});
+const UPSTREAM_HTTPS_AGENT = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 256,
+});
+
+function createCaseInsensitiveHeaders(rawHeadersObj) {
+  const map = new Map();
+  for (const [k, v] of Object.entries(rawHeadersObj || {})) {
+    if (v === undefined) continue;
+    const lk = k.toLowerCase();
+    const valStr = Array.isArray(v) ? v.join(lk === 'set-cookie' ? '\n' : ', ') : String(v);
+    map.set(lk, valStr);
+  }
+  return {
+    get(name) {
+      return map.get(String(name || '').toLowerCase()) ?? null;
+    },
+    has(name) {
+      return map.has(String(name || '').toLowerCase());
+    },
+    forEach(cb) {
+      for (const [k, v] of map.entries()) {
+        cb(v, k);
+      }
+    },
+  };
+}
+
+function createDecompressedStream(rawRes) {
+  const enc = String(rawRes.headers?.['content-encoding'] || '')
+    .trim()
+    .toLowerCase();
+  if (!enc || enc === 'identity') return rawRes;
+  let decoder = null;
+  if (enc === 'gzip' || enc === 'x-gzip') decoder = zlib.createGunzip();
+  else if (enc === 'deflate') decoder = zlib.createInflate();
+  else if (enc === 'br') decoder = zlib.createBrotliDecompress();
+  if (!decoder) return rawRes;
+  rawRes.on('error', (err) => decoder.destroy(err));
+  rawRes.pipe(decoder);
+  return decoder;
+}
+
+export function upstreamFetch(urlStr, options = {}) {
+  const {
+    method = 'GET',
+    headers = {},
+    body,
+    signal,
+    headersTimeoutMs = DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS,
+    bodyTimeoutMs = DEFAULT_UPSTREAM_BODY_TIMEOUT_MS,
+  } = options;
+
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const abortErr = new Error('The operation was aborted');
+      abortErr.name = 'AbortError';
+      abortErr.code = 'ABORT_ERR';
+      reject(abortErr);
+      return;
+    }
+
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(urlStr);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    const isHttps = parsedUrl.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    const agent = isHttps ? UPSTREAM_HTTPS_AGENT : UPSTREAM_HTTP_AGENT;
+
+    const outHeaders = {};
+    for (const [k, v] of Object.entries(headers || {})) {
+      if (v === undefined || v === null) continue;
+      if (k.toLowerCase() === 'accept-encoding') continue;
+      outHeaders[k] = v;
+    }
+    outHeaders['accept-encoding'] = 'identity';
+
+    let bodyBuf = null;
+    if (body !== undefined && body !== null) {
+      bodyBuf = Buffer.isBuffer(body)
+        ? body
+        : body instanceof Uint8Array
+          ? Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+          : Buffer.from(String(body), 'utf8');
+      outHeaders['content-length'] = String(bodyBuf.length);
+    }
+
+    let settledHeaders = false;
+    let rawResRef = null;
+    let decodedRef = null;
+    let headersTimer = null;
+    let bodyTimer = null;
+
+    const clearHeadersTimer = () => {
+      if (headersTimer) {
+        clearTimeout(headersTimer);
+        headersTimer = null;
+      }
+    };
+    const clearBodyTimer = () => {
+      if (bodyTimer) {
+        clearTimeout(bodyTimer);
+        bodyTimer = null;
+      }
+    };
+
+    const armBodyTimer = (onTimeout) => {
+      clearBodyTimer();
+      if (bodyTimeoutMs > 0) {
+        bodyTimer = setTimeout(() => {
+          bodyTimer = null;
+          const bErr = new Error(`Upstream body idle timeout after ${bodyTimeoutMs}ms`);
+          bErr.code = 'AGY_UPSTREAM_BODY_TIMEOUT';
+          onTimeout(bErr);
+        }, bodyTimeoutMs);
+        bodyTimer.unref?.();
+      }
+    };
+
+    const cleanupSignal = () => {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const req = transport.request(
+      parsedUrl,
+      {
+        method,
+        headers: outHeaders,
+        agent,
+      },
+      (rawRes) => {
+        settledHeaders = true;
+        clearHeadersTimer();
+        rawResRef = rawRes;
+        const decoded = createDecompressedStream(rawRes);
+        decodedRef = decoded;
+
+        const chunkQueue = [];
+        const waiterQueue = [];
+        let streamEnded = false;
+        let streamErr = null;
+
+        const failStream = (err) => {
+          if (streamEnded || streamErr) return;
+          streamErr = err;
+          clearBodyTimer();
+          cleanupSignal();
+          try {
+            rawRes.destroy();
+          } catch {}
+          if (decoded !== rawRes) {
+            try {
+              decoded.destroy();
+            } catch {}
+          }
+          while (waiterQueue.length > 0) {
+            waiterQueue.shift().reject(err);
+          }
+        };
+
+        armBodyTimer(failStream);
+
+        rawRes.on('data', () => {
+          if (!streamEnded && !streamErr) {
+            armBodyTimer(failStream);
+          }
+        });
+
+        decoded.on('data', (chunk) => {
+          const u8 = chunk instanceof Uint8Array ? chunk : Buffer.from(chunk);
+          if (waiterQueue.length > 0) {
+            waiterQueue.shift().resolve({ done: false, value: u8 });
+          } else {
+            chunkQueue.push(u8);
+          }
+        });
+
+        decoded.on('end', () => {
+          if (streamErr) return;
+          streamEnded = true;
+          clearBodyTimer();
+          cleanupSignal();
+          while (waiterQueue.length > 0) {
+            waiterQueue.shift().resolve({ done: true, value: undefined });
+          }
+        });
+
+        decoded.on('error', (err) => {
+          failStream(err);
+        });
+
+        rawRes.on('aborted', () => {
+          if (!streamEnded) {
+            const abErr = new Error('Upstream response stream aborted prematurely');
+            abErr.code = 'ECONNRESET';
+            failStream(abErr);
+          }
+        });
+
+        const readAllBuffer = async () => {
+          const parts = [];
+          const reader = respObj.body.getReader();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            parts.push(Buffer.isBuffer(value) ? value : Buffer.from(value));
+          }
+          return Buffer.concat(parts);
+        };
+
+        const status = rawRes.statusCode || 502;
+        const respObj = {
+          status,
+          ok: status >= 200 && status < 300,
+          headers: createCaseInsensitiveHeaders(rawRes.headers),
+          body: {
+            getReader() {
+              return {
+                read() {
+                  if (chunkQueue.length > 0) {
+                    return Promise.resolve({ done: false, value: chunkQueue.shift() });
+                  }
+                  if (streamErr) {
+                    return Promise.reject(streamErr);
+                  }
+                  if (streamEnded) {
+                    return Promise.resolve({ done: true, value: undefined });
+                  }
+                  return new Promise((resRead, rejRead) => {
+                    waiterQueue.push({ resolve: resRead, reject: rejRead });
+                  });
+                },
+                cancel() {
+                  clearBodyTimer();
+                  cleanupSignal();
+                  try {
+                    rawRes.destroy();
+                  } catch {}
+                  return Promise.resolve();
+                },
+              };
+            },
+          },
+          async arrayBuffer() {
+            const buf = await readAllBuffer();
+            return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+          },
+          async text() {
+            const buf = await readAllBuffer();
+            return buf.toString('utf8');
+          },
+        };
+
+        resolve(respObj);
+      }
+    );
+
+    const onAbort = () => {
+      clearHeadersTimer();
+      clearBodyTimer();
+      cleanupSignal();
+      const abortErr = new Error('The operation was aborted');
+      abortErr.name = 'AbortError';
+      abortErr.code = 'ABORT_ERR';
+      try {
+        req.destroy(abortErr);
+      } catch {}
+      if (rawResRef) {
+        try {
+          rawResRef.destroy(abortErr);
+        } catch {}
+      }
+      if (decodedRef && decodedRef !== rawResRef) {
+        try {
+          decodedRef.destroy(abortErr);
+        } catch {}
+      }
+      if (!settledHeaders) {
+        settledHeaders = true;
+        reject(abortErr);
+      }
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (headersTimeoutMs > 0) {
+      headersTimer = setTimeout(() => {
+        headersTimer = null;
+        if (settledHeaders) return;
+        settledHeaders = true;
+        cleanupSignal();
+        const hErr = new Error(`Upstream headers timeout after ${headersTimeoutMs}ms`);
+        hErr.code = 'AGY_UPSTREAM_HEADERS_TIMEOUT';
+        try {
+          req.destroy(hErr);
+        } catch {}
+        reject(hErr);
+      }, headersTimeoutMs);
+      headersTimer.unref?.();
+    }
+
+    req.on('error', (err) => {
+      clearHeadersTimer();
+      if (!settledHeaders) {
+        settledHeaders = true;
+        cleanupSignal();
+        reject(err);
+      }
+    });
+
+    if (bodyBuf && bodyBuf.length > 0) {
+      req.end(bodyBuf);
+    } else {
+      req.end();
+    }
+  });
+}
+
 export function startAgyChainGuardServer(options = {}) {
   const guard = new AgyChainGuard(options);
   const host = options.host || '127.0.0.1';
@@ -1436,12 +4343,21 @@ export function startAgyChainGuardServer(options = {}) {
         JSON.stringify(
           {
             ok: true,
-            version: '1.2.7',
+            version: GUARD_VERSION,
             upstreamUrl: guard.upstreamUrl,
             midTopicPolicy: guard.midTopicPolicy,
+            softLineageCompaction: guard.softLineageCompaction,
+            hotTailTokenRange: [guard.hotTailMinTokens, guard.hotTailTargetTokens, guard.hotTailMaxTokens],
+            softLineageMaxPayloadBytes: guard.softLineageMaxPayloadBytes,
+            softLineageMaxAgeMs: guard.softLineageMaxAgeMs,
+            stateSnapshotEnabled: Boolean(guard.stateSnapshotPath),
+            preHeaderKeepAliveRangeMs: [guard.preHeaderKeepAliveMinMs, guard.preHeaderKeepAliveMaxMs],
             keepAliveRangeMs: [guard.keepAliveMinMs, guard.keepAliveMaxMs],
+            upstreamHeadersTimeoutMs: guard.upstreamHeadersTimeoutMs,
+            upstreamBodyTimeoutMs: guard.upstreamBodyTimeoutMs,
             preDoneDrainMs: guard.preDoneDrainMs,
             activeTapes: guard.tapes.size,
+            globalCachedSignatures: guard.globalSignedToolCallsById.size,
             maxTapes: guard.maxTapes,
             stats: guard.stats,
           },
@@ -1486,9 +4402,11 @@ export function startAgyChainGuardServer(options = {}) {
       }
 
       const auth = req.headers.authorization || '';
-      const plan = guard.normalizeOutboundRequest(body, auth);
+      const plan = guard.normalizeOutboundRequest(body, auth, req.headers);
 
       let sseHeadersCommitted = false;
+      let turnSettled = false;
+      let upstreamHeadersReceived = false;
       let downstreamDataFramesCount = 0;
       let keepAliveTimer = null;
       let keepAliveStopped = false;
@@ -1524,30 +4442,39 @@ export function startAgyChainGuardServer(options = {}) {
         }
       };
 
-      const sampleKeepAliveDelayMs = () => {
-        if (guard.keepAliveMaxMs <= guard.keepAliveMinMs) return guard.keepAliveMinMs;
-        return crypto.randomInt(guard.keepAliveMinMs, guard.keepAliveMaxMs + 1);
+      const sampleKeepAliveDelayMs = (isPreHeaderPhase = false) => {
+        const minMs = isPreHeaderPhase ? guard.preHeaderKeepAliveMinMs : guard.keepAliveMinMs;
+        const maxMs = isPreHeaderPhase ? guard.preHeaderKeepAliveMaxMs : guard.keepAliveMaxMs;
+        if (maxMs <= minMs) return minMs;
+        return crypto.randomInt(minMs, maxMs + 1);
       };
 
       const resetKeepAlive = () => {
-        if (!body.stream || keepAliveStopped || guard.keepAliveMinMs <= 0 || clientClosedEarly) return;
+        if (!body.stream || keepAliveStopped || clientClosedEarly) return;
+        const isPreHeaderPhase = !upstreamHeadersReceived && !sseHeadersCommitted;
+        const activeMinMs = isPreHeaderPhase ? guard.preHeaderKeepAliveMinMs : guard.keepAliveMinMs;
+        if (activeMinMs <= 0) return;
         if (keepAliveTimer) clearTimeout(keepAliveTimer);
         keepAliveTimer = setTimeout(() => {
           keepAliveTimer = null;
           if (keepAliveStopped || clientClosedEarly || res.writableEnded || res.destroyed) return;
+          const wasPreHeader = !upstreamHeadersReceived && !sseHeadersCommitted;
           commitSseHeaders(200);
           // New-API OaiStreamHandler holds a 1-chunk lookbehind buffer (lastStreamData).
           // When zero data frames have been sent downstream yet, emit 2 variable-length frames
           // so Frame #1 immediately flushes out of lastStreamData onto the Tunnel socket!
           const framesToEmit = downstreamDataFramesCount === 0 ? 2 : 1;
           guard.stats.keepAlivePulsesSent++;
+          if (wasPreHeader) {
+            guard.stats.preHeaderKeepAlivePulsesSent++;
+          }
           for (let i = 0; i < framesToEmit; i++) {
             safeResWrite(buildVariableKeepAliveSseFrame(streamModelName));
             downstreamDataFramesCount++;
             guard.stats.keepAliveFramesSent++;
           }
           resetKeepAlive();
-        }, sampleKeepAliveDelayMs());
+        }, sampleKeepAliveDelayMs(isPreHeaderPhase));
         keepAliveTimer.unref?.();
       };
 
@@ -1563,12 +4490,15 @@ export function startAgyChainGuardServer(options = {}) {
           resetKeepAlive();
         }
 
-        const upResp = await fetch(`${guard.upstreamUrl}${req.url}`, {
+        const upResp = await upstreamFetch(`${guard.upstreamUrl}${req.url}`, {
           method: 'POST',
           headers: upHeaders,
           body: JSON.stringify(plan.outboundBody),
           signal: abortController.signal,
+          headersTimeoutMs: guard.upstreamHeadersTimeoutMs,
+          bodyTimeoutMs: guard.upstreamBodyTimeoutMs,
         });
+        upstreamHeadersReceived = true;
 
         if (!body.stream) {
           stopKeepAlive();
@@ -1592,11 +4522,18 @@ export function startAgyChainGuardServer(options = {}) {
 
           if (isValidCompletion) {
             // Commit EXACT unmodified upstream message for Stravia signature integrity
+            turnSettled = true;
             guard.commitCompletedTurn(plan, msg);
             if (typeof msg.content === 'string') {
-              const shielded = shieldFlowlockCommentCollision(msg.content);
-              if (shielded !== msg.content) {
+              const { healedText, healedCount } = healVcpTextToolEscapes(msg.content);
+              if (healedCount > 0) {
+                guard.stats.vcpTextToolEscapesHealed += healedCount;
+              }
+              const shielded = shieldFlowlockCommentCollision(healedText);
+              if (shielded !== healedText) {
                 guard.stats.flowlockCommentsShielded++;
+              }
+              if (shielded !== msg.content) {
                 parsedJson.choices[0].message.content = shielded;
                 res.writeHead(upResp.status, {
                   'Content-Type': upResp.headers.get('content-type') || 'application/json; charset=utf-8',
@@ -1620,6 +4557,7 @@ export function startAgyChainGuardServer(options = {}) {
         if (!upResp.ok || !upContentType.includes('text/event-stream')) {
           stopKeepAlive();
           const errText = await upResp.text();
+          guard.stats.rejectReasons.non200OrNonSse++;
           guard.recordAbortedOrFailedTurn();
           if (!sseHeadersCommitted && !res.headersSent) {
             res.writeHead(upResp.status, {
@@ -1642,15 +4580,79 @@ export function startAgyChainGuardServer(options = {}) {
         }
 
         commitSseHeaders(upResp.status);
+        resetKeepAlive();
 
         let reasoningAcc = '';
         let contentAcc = '';
+        let clientShieldAcc = '';
+        const vcpEscapeHealer = new VcpTextToolStreamHealer();
+        let lastChunkMeta = null;
         const toolCallMap = new Map();
         let sseBuf = '';
         let sawFinishReason = false;
         let sawDone = false;
         let sawSseError = false;
         let streamReadError = false;
+
+        const settleStreamTurnOnce = () => {
+          if (turnSettled) return;
+          turnSettled = true;
+          const hasAnyAssistantOutput =
+            contentAcc.length > 0 || reasoningAcc.length > 0 || toolCallMap.size > 0;
+          const canCommit =
+            upResp.ok &&
+            !clientClosedEarly &&
+            !streamReadError &&
+            !sawSseError &&
+            !isErrorLikeText(contentAcc) &&
+            (sawFinishReason || (sawDone && hasAnyAssistantOutput));
+
+          if (canCommit) {
+            const sortedToolCalls = [...toolCallMap.entries()]
+              .sort((a, b) => a[0] - b[0])
+              .map(([, v]) => v);
+            const assembledAssistant = {
+              role: 'assistant',
+              content: contentAcc,
+              ...(reasoningAcc ? { reasoning_content: reasoningAcc } : {}),
+              ...(sortedToolCalls.length > 0 ? { tool_calls: sortedToolCalls } : {}),
+            };
+            guard.commitCompletedTurn(plan, assembledAssistant);
+          } else {
+            if (clientClosedEarly) guard.stats.rejectReasons.clientClosedBeforeDone++;
+            else if (streamReadError) guard.stats.rejectReasons.streamReadError++;
+            else if (sawSseError || isErrorLikeText(contentAcc)) guard.stats.rejectReasons.sseError++;
+            else guard.stats.rejectReasons.incompleteNoFinish++;
+            guard.recordAbortedOrFailedTurn();
+          }
+        };
+
+        const emitPendingHealerFlushChunk = () => {
+          if (!vcpEscapeHealer.hasPending()) return;
+          const flushed = vcpEscapeHealer.flush();
+          if (flushed.healedCount > 0) {
+            guard.stats.vcpTextToolEscapesHealed += flushed.healedCount;
+          }
+          if (flushed.text.length > 0) {
+            const { clientDelta, shieldedCount } = shieldFlowlockStreamDelta(
+              clientShieldAcc,
+              flushed.text
+            );
+            clientShieldAcc += flushed.text;
+            if (shieldedCount > 0) {
+              guard.stats.flowlockCommentsShielded += Math.max(1, shieldedCount);
+            }
+            const syntheticChunk = {
+              id: lastChunkMeta?.id || `chatcmpl-guard-flush-${Date.now()}`,
+              object: 'chat.completion.chunk',
+              ...(lastChunkMeta?.created ? { created: lastChunkMeta.created } : {}),
+              ...(lastChunkMeta?.model ? { model: lastChunkMeta.model } : {}),
+              choices: [{ index: 0, delta: { content: clientDelta }, finish_reason: null }],
+            };
+            downstreamDataFramesCount++;
+            safeResWrite(`data: ${JSON.stringify(syntheticChunk)}\n\n`);
+          }
+        };
 
         const processAndForwardSseLine = async (rawLine) => {
           const trimmed = rawLine.trim();
@@ -1675,12 +4677,14 @@ export function startAgyChainGuardServer(options = {}) {
           }
           if (payload === '[DONE]') {
             stopKeepAlive();
+            emitPendingHealerFlushChunk();
             sawDone = true;
-            // Allow Go New-API's async dataHandler goroutine to drain dataChan & flush large
-            // tool_calls chunks before scanner hits [DONE] and closes stopChan!
             if (guard.preDoneDrainMs > 0 && !clientClosedEarly) {
               await sleepMs(guard.preDoneDrainMs);
             }
+            // Commit tape synchronously BEFORE forwarding [DONE] downstream so fast local tools
+            // never race ahead of delayed trans-oceanic upstream TCP/chunked EOF.
+            settleStreamTurnOnce();
             downstreamCompleted = true;
             safeResWrite(`${rawLine}\n`);
             return;
@@ -1695,6 +4699,13 @@ export function startAgyChainGuardServer(options = {}) {
               safeResWrite(`${rawLine}\n`);
               return;
             }
+            if (parsed?.id || parsed?.model) {
+              lastChunkMeta = {
+                id: parsed.id,
+                created: parsed.created,
+                model: parsed.model,
+              };
+            }
             const choice = parsed?.choices?.[0];
             if (choice) {
               if (choice.finish_reason) {
@@ -1705,22 +4716,43 @@ export function startAgyChainGuardServer(options = {}) {
                 }
               }
               const delta = choice.delta;
+              const hasStringContent = Boolean(delta && typeof delta.content === 'string');
+
+              if (!hasStringContent && choice.finish_reason && vcpEscapeHealer.hasPending()) {
+                emitPendingHealerFlushChunk();
+              }
+
               if (delta) {
                 if (typeof delta.reasoning_content === 'string') reasoningAcc += delta.reasoning_content;
                 else if (typeof delta.reasoning === 'string') reasoningAcc += delta.reasoning;
-                if (typeof delta.content === 'string') {
-                  const prevRawAcc = contentAcc;
+                if (hasStringContent) {
                   // 1. Accumulate RAW unmodified content for Stravia tape signature verification
                   contentAcc += delta.content;
 
-                  // 2. Seam-safe shield for downstream VChat Flowlock parser against <!--sh:...-->
-                  if (delta.content.length > 0) {
-                    const { clientDelta, shieldedCount } = shieldFlowlockStreamDelta(prevRawAcc, delta.content);
-                    if (clientDelta !== delta.content) {
-                      guard.stats.flowlockCommentsShielded += Math.max(1, shieldedCount);
-                      parsed.choices[0].delta.content = clientDelta;
-                      outLine = `data: ${JSON.stringify(parsed)}`;
-                    }
+                  // 2. Dual-view downstream healing: VCP unclosed ESCAPE healer -> Flowlock <!--sh:...--> shield
+                  const fed = vcpEscapeHealer.feed(delta.content);
+                  let healedDelta = fed.text;
+                  let healedCnt = fed.healedCount;
+                  if (choice.finish_reason && vcpEscapeHealer.hasPending()) {
+                    const fl = vcpEscapeHealer.flush();
+                    healedDelta += fl.text;
+                    healedCnt += fl.healedCount;
+                  }
+                  if (healedCnt > 0) {
+                    guard.stats.vcpTextToolEscapesHealed += healedCnt;
+                  }
+
+                  const { clientDelta, shieldedCount } = shieldFlowlockStreamDelta(
+                    clientShieldAcc,
+                    healedDelta
+                  );
+                  clientShieldAcc += healedDelta;
+                  if (shieldedCount > 0) {
+                    guard.stats.flowlockCommentsShielded += Math.max(1, shieldedCount);
+                  }
+                  if (clientDelta !== delta.content) {
+                    parsed.choices[0].delta.content = clientDelta;
+                    outLine = `data: ${JSON.stringify(parsed)}`;
                   }
                 }
                 if (Array.isArray(delta.tool_calls)) {
@@ -1771,7 +4803,11 @@ export function startAgyChainGuardServer(options = {}) {
               await processAndForwardSseLine(line);
             }
           }
-        } catch {
+        } catch (readErr) {
+          if (readErr?.code === 'AGY_UPSTREAM_BODY_TIMEOUT') {
+            guard.stats.upstreamBodyTimeouts++;
+            guard.stats.rejectReasons.upstreamBodyTimeout++;
+          }
           if (!sawDone) {
             streamReadError = true;
           }
@@ -1782,47 +4818,39 @@ export function startAgyChainGuardServer(options = {}) {
         if (sawDone && guard.preDoneDrainMs > 0 && !clientClosedEarly) {
           await sleepMs(Math.min(25, guard.preDoneDrainMs));
         }
+        // Fallback settlement for streams that reached EOF without emitting data: [DONE]
+        settleStreamTurnOnce();
         downstreamCompleted = true;
         if (!res.writableEnded && !res.destroyed) {
           res.end();
         }
-
-        const hasAnyAssistantOutput =
-          contentAcc.length > 0 || reasoningAcc.length > 0 || toolCallMap.size > 0;
-        const canCommit =
-          upResp.ok &&
-          !clientClosedEarly &&
-          !streamReadError &&
-          !sawSseError &&
-          !isErrorLikeText(contentAcc) &&
-          (sawFinishReason || (sawDone && hasAnyAssistantOutput));
-
-        if (canCommit) {
-          const sortedToolCalls = [...toolCallMap.entries()]
-            .sort((a, b) => a[0] - b[0])
-            .map(([, v]) => v);
-          const assembledAssistant = {
-            role: 'assistant',
-            content: contentAcc,
-            ...(reasoningAcc ? { reasoning_content: reasoningAcc } : {}),
-            ...(sortedToolCalls.length > 0 ? { tool_calls: sortedToolCalls } : {}),
-          };
-          guard.commitCompletedTurn(plan, assembledAssistant);
-        } else {
-          if (clientClosedEarly) guard.stats.rejectReasons.clientClosedBeforeDone++;
-          else if (streamReadError) guard.stats.rejectReasons.streamReadError++;
-          else if (sawSseError || isErrorLikeText(contentAcc)) guard.stats.rejectReasons.sseError++;
-          else guard.stats.rejectReasons.incompleteNoFinish++;
-          guard.recordAbortedOrFailedTurn();
-        }
       } catch (err) {
         stopKeepAlive();
-        guard.recordAbortedOrFailedTurn();
+        const isHeadersTimeout = err?.code === 'AGY_UPSTREAM_HEADERS_TIMEOUT';
+        if (!turnSettled) {
+          if (isHeadersTimeout) {
+            guard.stats.upstreamHeadersTimeouts++;
+            guard.stats.rejectReasons.upstreamHeadersTimeout++;
+          } else if (clientClosedEarly) {
+            guard.stats.rejectReasons.clientClosedBeforeDone++;
+          }
+          guard.recordAbortedOrFailedTurn();
+        }
         if (!res.headersSent) {
-          const code = clientClosedEarly ? 499 : 502;
+          const code = clientClosedEarly ? 499 : isHeadersTimeout ? 504 : 502;
           res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ error: { message: String(err?.message || err) } }));
         } else if (!res.writableEnded) {
+          if (!clientClosedEarly) {
+            const errPayload = {
+              error: {
+                message: String(err?.message || err),
+                type: isHeadersTimeout ? 'upstream_headers_timeout' : 'upstream_connection_error',
+                code: isHeadersTimeout ? 504 : 502,
+              },
+            };
+            safeResWrite(`data: ${JSON.stringify(errPayload)}\n\n`);
+          }
           res.end();
         }
       }
@@ -1833,11 +4861,13 @@ export function startAgyChainGuardServer(options = {}) {
     try {
       const hasBody = req.method !== 'GET' && req.method !== 'HEAD';
       const bodyBuf = hasBody ? await readRequestBodyBounded(req, guard.maxBodyBytes) : undefined;
-      const upResp = await fetch(`${guard.upstreamUrl}${req.url}`, {
+      const upResp = await upstreamFetch(`${guard.upstreamUrl}${req.url}`, {
         method: req.method,
         headers: buildPassthroughHeaders(req.headers),
         body: hasBody && bodyBuf && bodyBuf.length > 0 ? bodyBuf : undefined,
         signal: abortController.signal,
+        headersTimeoutMs: guard.upstreamHeadersTimeoutMs,
+        bodyTimeoutMs: guard.upstreamBodyTimeoutMs,
       });
 
       const respHeaders = {};
@@ -1861,6 +4891,10 @@ export function startAgyChainGuardServer(options = {}) {
     }
   });
 
+  server.on('close', () => {
+    guard.flushStateSnapshotSync();
+  });
+
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => {
@@ -1875,12 +4909,51 @@ function parseCliArgs(argv) {
     host: process.env.AGY_GUARD_HOST || '127.0.0.1',
     port: Number(process.env.AGY_GUARD_PORT || 23472),
     upstreamUrl: process.env.AGY_GUARD_UPSTREAM || 'http://127.0.0.1:23471',
-    midTopicPolicy: process.env.AGY_GUARD_MID_TOPIC_POLICY || 'bootstrap_fresh_context',
+    midTopicPolicy: process.env.AGY_GUARD_MID_TOPIC_POLICY || 'passthrough_warn',
     maxTapes: Number(process.env.AGY_GUARD_MAX_TAPES || DEFAULT_MAX_TAPES),
     maxBodyMb: Number(process.env.AGY_GUARD_MAX_BODY_MB || 64),
     keepAliveMinMs: Number(process.env.AGY_GUARD_KEEPALIVE_MIN_MS ?? DEFAULT_KEEPALIVE_MIN_MS),
     keepAliveMaxMs: Number(process.env.AGY_GUARD_KEEPALIVE_MAX_MS ?? DEFAULT_KEEPALIVE_MAX_MS),
+    preHeaderKeepAliveMinMs:
+      process.env.AGY_GUARD_PRE_HEADER_KEEPALIVE_MIN_MS !== undefined
+        ? Number(process.env.AGY_GUARD_PRE_HEADER_KEEPALIVE_MIN_MS)
+        : undefined,
+    preHeaderKeepAliveMaxMs:
+      process.env.AGY_GUARD_PRE_HEADER_KEEPALIVE_MAX_MS !== undefined
+        ? Number(process.env.AGY_GUARD_PRE_HEADER_KEEPALIVE_MAX_MS)
+        : undefined,
+    upstreamHeadersTimeoutMs: Number(
+      process.env.AGY_GUARD_UPSTREAM_HEADERS_TIMEOUT_MS ?? DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS
+    ),
+    upstreamBodyTimeoutMs: Number(
+      process.env.AGY_GUARD_UPSTREAM_BODY_TIMEOUT_MS ?? DEFAULT_UPSTREAM_BODY_TIMEOUT_MS
+    ),
     preDoneDrainMs: Number(process.env.AGY_GUARD_PRE_DONE_DRAIN_MS ?? DEFAULT_PRE_DONE_DRAIN_MS),
+    softLineageCompaction:
+      String(process.env.AGY_GUARD_SOFT_LINEAGE_COMPACTION ?? 'true').toLowerCase() !== 'false',
+    hotTailMinTokens:
+      process.env.AGY_GUARD_HOT_TAIL_MIN_TOKENS !== undefined
+        ? Number(process.env.AGY_GUARD_HOT_TAIL_MIN_TOKENS)
+        : DEFAULT_HOT_TAIL_MIN_TOKENS,
+    hotTailTargetTokens:
+      process.env.AGY_GUARD_HOT_TAIL_TARGET_TOKENS !== undefined
+        ? Number(process.env.AGY_GUARD_HOT_TAIL_TARGET_TOKENS)
+        : DEFAULT_HOT_TAIL_TARGET_TOKENS,
+    hotTailMaxTokens:
+      process.env.AGY_GUARD_HOT_TAIL_MAX_TOKENS !== undefined
+        ? Number(process.env.AGY_GUARD_HOT_TAIL_MAX_TOKENS)
+        : DEFAULT_HOT_TAIL_MAX_TOKENS,
+    softLineageMaxPayloadBytes:
+      process.env.AGY_GUARD_SOFT_LINEAGE_MAX_PAYLOAD_BYTES !== undefined
+        ? Number(process.env.AGY_GUARD_SOFT_LINEAGE_MAX_PAYLOAD_BYTES)
+        : DEFAULT_SOFT_LINEAGE_MAX_PAYLOAD_BYTES,
+    softLineageMaxAgeMs:
+      process.env.AGY_GUARD_SOFT_LINEAGE_MAX_AGE_MS !== undefined
+        ? Number(process.env.AGY_GUARD_SOFT_LINEAGE_MAX_AGE_MS)
+        : DEFAULT_SOFT_LINEAGE_MAX_AGE_MS,
+    straviaEpochFile: process.env.AGY_GUARD_STRAVIA_EPOCH_FILE || null,
+    stateSnapshotPath: process.env.AGY_GUARD_STATE_FILE,
+    noStateFile: false,
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -1906,10 +4979,33 @@ function parseCliArgs(argv) {
       opts.keepAliveMinMs = Number(argv[++i]);
     } else if (arg === '--keepalive-max-ms' && argv[i + 1]) {
       opts.keepAliveMaxMs = Number(argv[++i]);
+    } else if (arg === '--pre-header-keepalive-min-ms' && argv[i + 1]) {
+      opts.preHeaderKeepAliveMinMs = Number(argv[++i]);
+    } else if (arg === '--pre-header-keepalive-max-ms' && argv[i + 1]) {
+      opts.preHeaderKeepAliveMaxMs = Number(argv[++i]);
+    } else if (arg === '--upstream-headers-timeout-ms' && argv[i + 1]) {
+      opts.upstreamHeadersTimeoutMs = Number(argv[++i]);
+    } else if (arg === '--upstream-body-timeout-ms' && argv[i + 1]) {
+      opts.upstreamBodyTimeoutMs = Number(argv[++i]);
     } else if (arg === '--pre-done-drain-ms' && argv[i + 1]) {
       opts.preDoneDrainMs = Number(argv[++i]);
+    } else if (arg === '--no-soft-lineage-compaction') {
+      opts.softLineageCompaction = false;
+    } else if (arg === '--stravia-epoch-file' && argv[i + 1]) {
+      opts.straviaEpochFile = argv[++i];
+    } else if (arg === '--state-file' && argv[i + 1]) {
+      opts.stateSnapshotPath = argv[++i];
+    } else if (arg === '--no-state-file') {
+      opts.noStateFile = true;
     }
   }
+
+  const safeHost = String(opts.host || '127.0.0.1').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const resolvedStatePath = opts.noStateFile
+    ? null
+    : opts.stateSnapshotPath !== undefined
+      ? opts.stateSnapshotPath || null
+      : path.join(os.tmpdir(), `agy-chain-guard-state-${safeHost}-${opts.port}.json`);
 
   return {
     host: opts.host,
@@ -1920,7 +5016,19 @@ function parseCliArgs(argv) {
     maxBodyBytes: opts.maxBodyMb * 1024 * 1024,
     keepAliveMinMs: opts.keepAliveMinMs,
     keepAliveMaxMs: opts.keepAliveMaxMs,
+    preHeaderKeepAliveMinMs: opts.preHeaderKeepAliveMinMs,
+    preHeaderKeepAliveMaxMs: opts.preHeaderKeepAliveMaxMs,
+    upstreamHeadersTimeoutMs: opts.upstreamHeadersTimeoutMs,
+    upstreamBodyTimeoutMs: opts.upstreamBodyTimeoutMs,
     preDoneDrainMs: opts.preDoneDrainMs,
+    softLineageCompaction: opts.softLineageCompaction,
+    hotTailMinTokens: opts.hotTailMinTokens,
+    hotTailTargetTokens: opts.hotTailTargetTokens,
+    hotTailMaxTokens: opts.hotTailMaxTokens,
+    softLineageMaxPayloadBytes: opts.softLineageMaxPayloadBytes,
+    softLineageMaxAgeMs: opts.softLineageMaxAgeMs,
+    straviaEpochFile: opts.straviaEpochFile,
+    stateSnapshotPath: resolvedStatePath,
   };
 }
 
@@ -1932,10 +5040,11 @@ if (isMainModule) {
   startAgyChainGuardServer(cliOpts)
     .then(({ url, guard }) => {
       console.log(
-        `[agy-chain-guard v1.2.7] listening on ${url} -> upstream ${guard.upstreamUrl} (midTopicPolicy=${guard.midTopicPolicy}, maxTapes=${guard.maxTapes}, keepAlive=${guard.keepAliveMinMs}-${guard.keepAliveMaxMs}ms, drain=${guard.preDoneDrainMs}ms)`
+        `[agy-chain-guard v${GUARD_VERSION}] listening on ${url} -> upstream ${guard.upstreamUrl} (midTopicPolicy=${guard.midTopicPolicy}, softLineage=${guard.softLineageCompaction}, maxTapes=${guard.maxTapes}, preHeaderKeepAlive=${guard.preHeaderKeepAliveMinMs}-${guard.preHeaderKeepAliveMaxMs}ms, keepAlive=${guard.keepAliveMinMs}-${guard.keepAliveMaxMs}ms, upstreamTimeout=${guard.upstreamHeadersTimeoutMs}/${guard.upstreamBodyTimeoutMs}ms, drain=${guard.preDoneDrainMs}ms, stateSnapshot=${guard.stateSnapshotPath || 'off'}, restoredTapes=${guard.stats.tapesRestored}, restoredSigs=${guard.stats.signaturesRestored})`
       );
       const shutdown = (sig) => {
-        console.log(`[agy-chain-guard] received ${sig}, shutting down cleanly...`);
+        const saved = guard.flushStateSnapshotSync();
+        console.log(`[agy-chain-guard] received ${sig}, stateFlushed=${saved}, shutting down cleanly...`);
         process.exit(0);
       };
       process.on('SIGINT', () => shutdown('SIGINT'));

@@ -1,4 +1,6 @@
 node_modules/
+data/
+*state*.json
 .env
 .env.*
 *.log
@@ -6,5 +8,6 @@ node_modules/
 *.bak.*
 *.tmp
 tmp*
+*.zip
 .DS_Store
 Thumbs.db

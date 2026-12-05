@@ -1,9 +1,9 @@
 {
   "name": "agy-chain-guard",
-  "version": "1.2.7",
-  "private": true,
+  "version": "1.3.11",
+  "license": "MIT",
   "type": "module",
-  "description": "Zero-dependency OpenAI /v1/chat/completions Append-Only Shadow Tape Sidecar for StraviaPlatform & VCPChat",
+  "description": "Zero-dependency OpenAI /v1/chat/completions Append-Only Shadow Tape & SoftLineage Sidecar for StraviaPlatform (v0.7.10/v0.7.11+) and VCPChat",
   "engines": {
     "node": ">=18.0.0"
   },
@@ -12,6 +12,8 @@
     "test": "node test/test-guard-hardening.mjs",
     "test:ab": "node test/test-ab-vcpchat-matrix.mjs",
     "test:cross-model": "node test/test-cross-model-sim.mjs",
-    "test:all": "node test/test-guard-hardening.mjs && node test/test-ab-vcpchat-matrix.mjs && node test/test-cross-model-sim.mjs"
+    "test:soft-lineage": "node test/test-v1310-soft-lineage-security.mjs",
+    "test:v1311": "node test/test-v1311-multimedia-and-onering.mjs",
+    "test:all": "node test/test-guard-hardening.mjs && node test/test-ab-vcpchat-matrix.mjs && node test/test-cross-model-sim.mjs && node test/test-v1310-soft-lineage-security.mjs && node test/test-v1311-multimedia-and-onering.mjs"
   }
 }
