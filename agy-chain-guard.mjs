@@ -47,7 +47,7 @@ import zlib from 'node:zlib';
 // - Bounded memory: LRU tape eviction + idle TTL + maxBodyBytes guard.
 // ============================================================================
 
-const GUARD_VERSION = '1.3.11';
+const GUARD_VERSION = '1.3.12';
 const DEFAULT_MAX_TAPES = 128;
 const DEFAULT_TAPE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024; // 64 MB
@@ -1662,6 +1662,7 @@ export function sanitizeMessagesForTargetModel(
     signedToolCallsById = null,
     signedToolCallsByCallSig = null,
     allowTrailingPendingToolCall = false,
+    allowUnsignedToolHistory = false,
   } = {}
 ) {
   if (!Array.isArray(messages) || messages.length === 0) return [];
@@ -1749,7 +1750,7 @@ export function sanitizeMessagesForTargetModel(
                 sig = clonedTc?.extra_content?.google?.thought_signature;
               }
             }
-            if (!sig) {
+            if (!sig && !allowUnsignedToolHistory) {
               canKeepNative = false;
               break;
             }
@@ -1990,11 +1991,18 @@ export function sanitizeHotTailAssistantForSoftLineage(
 }
 
 export function canStraviaSoftLineageMatch(messagesSlice) {
-  if (!Array.isArray(messagesSlice) || messagesSlice.length < 2) return false;
+  if (!Array.isArray(messagesSlice) || messagesSlice.length === 0) return false;
   const first = messagesSlice[0];
   const last = messagesSlice[messagesSlice.length - 1];
-  if (!first || first.role !== 'user' || !last || last.role !== 'assistant') return false;
+  if (!first || !last || last.role !== 'assistant') return false;
   if (assistantHasPendingTools(last)) return false;
+  if (messagesSlice.length === 1) {
+    return hasStraviaShMarker(extractTextFromContent(last.content));
+  }
+  const validFirst =
+    first.role === 'user' ||
+    (first.role === 'assistant' && Array.isArray(first.tool_calls) && first.tool_calls.length > 0);
+  if (!validFirst) return false;
 
   const calls = new Set();
   const resolved = new Set();
@@ -2079,6 +2087,78 @@ export function canStraviaSoftLineageMatch(messagesSlice) {
   }
 
   return false;
+}
+
+export function splitSanitizedGroupIntoAtomicSubsteps(group) {
+  if (!group || !Array.isArray(group.messages) || group.messages.length < 2) return null;
+  const msgs = group.messages;
+  const steps = [];
+  let idx = 0;
+  while (idx < msgs.length) {
+    const m = msgs[idx];
+    if (!m || typeof m !== 'object') return null;
+    if (m.role === 'user') {
+      const slice = [m];
+      steps.push({
+        kind: 'user',
+        anchorFp: idx === 0 ? group.anchorFp : null,
+        messages: slice,
+        bytes: measureMessagesProjectedTextBytes(slice),
+        wireBytes: measureMessagesUtf8Bytes(slice),
+        tokens: estimateMessagesHotTailTokens(slice),
+      });
+      idx++;
+      continue;
+    }
+    if (m.role === 'assistant') {
+      const hasCalls = Array.isArray(m.tool_calls) && m.tool_calls.length > 0;
+      if (!hasCalls) {
+        const slice = [m];
+        steps.push({
+          kind: 'assistant_answer',
+          anchorFp: null,
+          messages: slice,
+          bytes: measureMessagesProjectedTextBytes(slice),
+          wireBytes: measureMessagesUtf8Bytes(slice),
+          tokens: estimateMessagesHotTailTokens(slice),
+        });
+        idx++;
+        continue;
+      }
+      const expectedIds = new Set();
+      for (const tc of m.tool_calls) {
+        if (!tc?.id || expectedIds.has(tc.id)) return null;
+        expectedIds.add(tc.id);
+      }
+      const slice = [m];
+      const resolvedIds = new Set();
+      idx++;
+      while (idx < msgs.length && msgs[idx]?.role === 'tool') {
+        const tm = msgs[idx];
+        if (!tm.tool_call_id || !expectedIds.has(tm.tool_call_id) || resolvedIds.has(tm.tool_call_id)) {
+          return null;
+        }
+        resolvedIds.add(tm.tool_call_id);
+        slice.push(tm);
+        idx++;
+        if (resolvedIds.size === expectedIds.size) break;
+      }
+      if (resolvedIds.size !== expectedIds.size) return null;
+      steps.push({
+        kind: 'tool_step',
+        anchorFp: null,
+        messages: slice,
+        bytes: measureMessagesProjectedTextBytes(slice),
+        wireBytes: measureMessagesUtf8Bytes(slice),
+        tokens: estimateMessagesHotTailTokens(slice),
+      });
+      continue;
+    }
+    return null;
+  }
+  const lastStep = steps[steps.length - 1];
+  if (!lastStep || lastStep.kind !== 'assistant_answer') return null;
+  return steps;
 }
 
 export function extractRetainedHotTailFromCommitted(
@@ -2195,10 +2275,61 @@ export function extractRetainedHotTailFromCommitted(
 
   for (let i = sanitizedGroups.length - 1; i >= 0; i--) {
     const g = sanitizedGroups[i];
-    if (accBytes + g.bytes > maxBytes) {
-      break;
-    }
-    if (accWireBytes + g.wireBytes > maxWireBytes) {
+    if (accBytes + g.bytes > maxBytes || accWireBytes + g.wireBytes > maxWireBytes) {
+      const alreadyMatchable =
+        selected.length > 0 &&
+        accTokens >= minTokens &&
+        canStraviaSoftLineageMatch(selected.flatMap((x) => x.messages));
+      if (!alreadyMatchable) {
+        const substeps = splitSanitizedGroupIntoAtomicSubsteps(g);
+        if (substeps && substeps.length > 1) {
+          const partialSteps = [];
+          let pBytes = 0;
+          let pWireBytes = 0;
+          let pTokens = 0;
+          for (let s = substeps.length - 1; s >= 0; s--) {
+            const st = substeps[s];
+            if (accBytes + pBytes + st.bytes > maxBytes) break;
+            if (accWireBytes + pWireBytes + st.wireBytes > maxWireBytes) break;
+            if ((selected.length > 0 || partialSteps.length > 0) && accTokens + pTokens + st.tokens > maxTokens) {
+              const cand = [
+                ...partialSteps.flatMap((x) => x.messages),
+                ...selected.flatMap((x) => x.messages),
+              ];
+              if (accTokens + pTokens >= minTokens && canStraviaSoftLineageMatch(cand)) {
+                break;
+              }
+            }
+            partialSteps.unshift(st);
+            pBytes += st.bytes;
+            pWireBytes += st.wireBytes;
+            pTokens += st.tokens;
+            if (accTokens + pTokens >= targetTokens) {
+              const cand = [
+                ...partialSteps.flatMap((x) => x.messages),
+                ...selected.flatMap((x) => x.messages),
+              ];
+              if (canStraviaSoftLineageMatch(cand)) {
+                break;
+              }
+            }
+          }
+          if (partialSteps.length > 0) {
+            const pAnchorFp = partialSteps.find((x) => x.anchorFp)?.anchorFp || null;
+            selected.unshift({
+              anchorFp: pAnchorFp,
+              messages: partialSteps.flatMap((x) => x.messages),
+              bytes: pBytes,
+              wireBytes: pWireBytes,
+              tokens: pTokens,
+              bareReasoningStripped: 0,
+            });
+            accBytes += pBytes;
+            accWireBytes += pWireBytes;
+            accTokens += pTokens;
+          }
+        }
+      }
       break;
     }
     if (selected.length > 0 && accTokens + g.tokens > maxTokens) {
@@ -2353,6 +2484,7 @@ export class AgyChainGuard {
   constructor(options = {}) {
     this.upstreamUrl = String(options.upstreamUrl || '').replace(/\/+$/, '');
     this.midTopicPolicy = options.midTopicPolicy || 'passthrough_warn';
+    this.allowUnsignedToolHistory = Boolean(options.allowUnsignedToolHistory);
     this.maxTapes = Number.isInteger(options.maxTapes) && options.maxTapes > 0 ? options.maxTapes : DEFAULT_MAX_TAPES;
     this.tapeTtlMs = Number.isInteger(options.tapeTtlMs) && options.tapeTtlMs > 0 ? options.tapeTtlMs : DEFAULT_TAPE_TTL_MS;
     this.maxBodyBytes = Number.isInteger(options.maxBodyBytes) && options.maxBodyBytes > 0 ? options.maxBodyBytes : DEFAULT_MAX_BODY_BYTES;
@@ -2677,7 +2809,7 @@ export class AgyChainGuard {
 
     if (userAnchors.length > 2) {
       for (let k = 1; k < userAnchors.length - 1; k++) {
-        if (!hotTail.anchorFps.has(userAnchors[k].fp)) {
+        if (!hotTail.anchorFps.has(userAnchors[k].fp) && !prevAnchorFpSet.has(userAnchors[k].fp)) {
           return { ok: false, reason: 'intermediate_anchor_not_in_retained_tail' };
         }
       }
@@ -3208,6 +3340,7 @@ export class AgyChainGuard {
           ...sanitizeMessagesForTargetModel(nonSys, requestedModel, {
             stripSignatures: true,
             stripCrossModelReasoning: true,
+            allowUnsignedToolHistory: this.allowUnsignedToolHistory,
           }),
         ];
       }
@@ -3415,7 +3548,7 @@ export class AgyChainGuard {
         !isToolLoopContinuation &&
         (isModelSwitch ||
           pendingStats.isToolModeSwitch ||
-          pendingStats.isCompactionReanchor ||
+          (pendingStats.isCompactionReanchor && !this.allowUnsignedToolHistory) ||
           this.midTopicPolicy === 'bootstrap_fresh_context');
       if (shouldBootstrapFresh) {
         if (!isModelSwitch && !pendingStats.isToolModeSwitch && !pendingStats.isCompactionReanchor) {
@@ -3485,6 +3618,7 @@ export class AgyChainGuard {
           stripCrossModelReasoning: isModelSwitch,
           signedToolCallsById: workingTrack.signedToolCallsById,
           signedToolCallsByCallSig: workingTrack.signedToolCallsByCallSig,
+          allowUnsignedToolHistory: this.allowUnsignedToolHistory,
         });
         const trayMetrics = { diaryEntriesDeduped: 0, distantRecallsWoken: 0, notFoundEchoesFiltered: 0, plainBlocksDeduped: 0, charsSaved: 0 };
         const trayBlock = extractNovelTrayDelta(
@@ -4346,6 +4480,7 @@ export function startAgyChainGuardServer(options = {}) {
             version: GUARD_VERSION,
             upstreamUrl: guard.upstreamUrl,
             midTopicPolicy: guard.midTopicPolicy,
+            allowUnsignedToolHistory: guard.allowUnsignedToolHistory,
             softLineageCompaction: guard.softLineageCompaction,
             hotTailTokenRange: [guard.hotTailMinTokens, guard.hotTailTargetTokens, guard.hotTailMaxTokens],
             softLineageMaxPayloadBytes: guard.softLineageMaxPayloadBytes,
@@ -4910,6 +5045,8 @@ function parseCliArgs(argv) {
     port: Number(process.env.AGY_GUARD_PORT || 23472),
     upstreamUrl: process.env.AGY_GUARD_UPSTREAM || 'http://127.0.0.1:23471',
     midTopicPolicy: process.env.AGY_GUARD_MID_TOPIC_POLICY || 'passthrough_warn',
+    allowUnsignedToolHistory:
+      String(process.env.AGY_GUARD_ALLOW_UNSIGNED_TOOL_HISTORY ?? 'false').toLowerCase() === 'true',
     maxTapes: Number(process.env.AGY_GUARD_MAX_TAPES || DEFAULT_MAX_TAPES),
     maxBodyMb: Number(process.env.AGY_GUARD_MAX_BODY_MB || 64),
     keepAliveMinMs: Number(process.env.AGY_GUARD_KEEPALIVE_MIN_MS ?? DEFAULT_KEEPALIVE_MIN_MS),
@@ -4991,6 +5128,8 @@ function parseCliArgs(argv) {
       opts.preDoneDrainMs = Number(argv[++i]);
     } else if (arg === '--no-soft-lineage-compaction') {
       opts.softLineageCompaction = false;
+    } else if (arg === '--allow-unsigned-tool-history') {
+      opts.allowUnsignedToolHistory = true;
     } else if (arg === '--stravia-epoch-file' && argv[i + 1]) {
       opts.straviaEpochFile = argv[++i];
     } else if (arg === '--state-file' && argv[i + 1]) {
@@ -5012,6 +5151,7 @@ function parseCliArgs(argv) {
     port: opts.port,
     upstreamUrl: opts.upstreamUrl,
     midTopicPolicy: opts.midTopicPolicy,
+    allowUnsignedToolHistory: opts.allowUnsignedToolHistory,
     maxTapes: opts.maxTapes,
     maxBodyBytes: opts.maxBodyMb * 1024 * 1024,
     keepAliveMinMs: opts.keepAliveMinMs,
@@ -5040,7 +5180,7 @@ if (isMainModule) {
   startAgyChainGuardServer(cliOpts)
     .then(({ url, guard }) => {
       console.log(
-        `[agy-chain-guard v${GUARD_VERSION}] listening on ${url} -> upstream ${guard.upstreamUrl} (midTopicPolicy=${guard.midTopicPolicy}, softLineage=${guard.softLineageCompaction}, maxTapes=${guard.maxTapes}, preHeaderKeepAlive=${guard.preHeaderKeepAliveMinMs}-${guard.preHeaderKeepAliveMaxMs}ms, keepAlive=${guard.keepAliveMinMs}-${guard.keepAliveMaxMs}ms, upstreamTimeout=${guard.upstreamHeadersTimeoutMs}/${guard.upstreamBodyTimeoutMs}ms, drain=${guard.preDoneDrainMs}ms, stateSnapshot=${guard.stateSnapshotPath || 'off'}, restoredTapes=${guard.stats.tapesRestored}, restoredSigs=${guard.stats.signaturesRestored})`
+        `[agy-chain-guard v${GUARD_VERSION}] listening on ${url} -> upstream ${guard.upstreamUrl} (midTopicPolicy=${guard.midTopicPolicy}, allowUnsignedToolHistory=${guard.allowUnsignedToolHistory}, softLineage=${guard.softLineageCompaction}, maxTapes=${guard.maxTapes}, preHeaderKeepAlive=${guard.preHeaderKeepAliveMinMs}-${guard.preHeaderKeepAliveMaxMs}ms, keepAlive=${guard.keepAliveMinMs}-${guard.keepAliveMaxMs}ms, upstreamTimeout=${guard.upstreamHeadersTimeoutMs}/${guard.upstreamBodyTimeoutMs}ms, drain=${guard.preDoneDrainMs}ms, stateSnapshot=${guard.stateSnapshotPath || 'off'}, restoredTapes=${guard.stats.tapesRestored}, restoredSigs=${guard.stats.signaturesRestored})`
       );
       const shutdown = (sig) => {
         const saved = guard.flushStateSnapshotSync();

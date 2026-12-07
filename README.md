@@ -1,6 +1,6 @@
-# AgyChainGuard (`v1.3.11`)
+# AgyChainGuard (`v1.3.12`)
 
-**面向 `VCPChat`、`VCPToolBox`、`DSH` 等动态富上下文 Agent 客户端与 `StraviaPlatform` (`v0.7.10` / `v0.7.11+`，完整兼容 `v0.7.11-beta.6`) 的零依赖标准 OpenAI `/v1/chat/completions` 只追加历史一致性与软血缘续链边车（Append-Only Shadow Tape & SoftLineage Sidecar）。**
+**面向 `VCPChat`、`VCPToolBox`、`DSH` 等动态富上下文 Agent 客户端与 `StraviaPlatform` (`v0.7.10` ~ `v0.7.13+`) 的零依赖标准 OpenAI `/v1/chat/completions` 只追加历史一致性与软血缘续链边车（Append-Only Shadow Tape & SoftLineage Sidecar）。**
 
 ---
 
@@ -20,10 +20,12 @@
 
 ---
 
-## 2. `v1.3.11` 核心架构能力
+## 2. `v1.3.12` 核心架构能力
 
-### 2.1 Stravia `SoftLineageIndex` 压缩热尾无缝续链与五重物理护栏 (`v1.3.10` – `v1.3.11`)
+### 2.1 Stravia `SoftLineageIndex` 压缩热尾无缝续链与五重物理护栏 (`v1.3.10` – `v1.3.12`)
 - **15k–30k Tokens 验签热尾嫁接**：当客户端触发 `<context_checkpoint>` 上下文压缩时，自动从已提交影子磁带尾部提取 `15k ~ 30k tokens`（默认目标 `20k`）带完整 `thought_signature` 与 `<!--sh:...-->` 的真实近期对话轮次嫁接于压缩快照之后，命中 Stravia `v0.7.10+` / `v0.7.11+` 的 `SoftLineageIndex` 软血缘续链，压缩后依旧保持同一 `generation_root_id` 不断链。
+- **重度多步工具轮原子子步切尾续链 (`v1.3.12`)**：当压缩前最后一轮包含 10~30+ 步重度原生 Function Calling（整轮达 350 KB ~ 680 KB+）时，自动将巨型工具轮解构为 `[assistant(tool_calls) + tool...]` 闭合原子子步并从尾部逆向截取适配 380 KB 配额的热尾后缀，同时命中 Stravia `SoftLineageIndex` 的 `retained_tail_strong`（32 KB 强尾窗）与 `history_marker_sh` 双通道，彻底根除重度工具轮压缩后的 `hot_tail_exceeds_380kb_ceiling` 断链冷启。
+- **双轨边车物理隔离与无签名工具历史透传 (`--allow-unsigned-tool-history`, `v1.3.12`)**：Stravia 主边车默认严格锁定 `false`（严防无 `thought_signature` 的历史 Gemini 工具调用触发上游 400）；面向 `gemini-web2api` 等服务端会话前缀匹配后端的独立边车可显式开启 `--allow-unsigned-tool-history --mid-topic-policy passthrough_warn --no-soft-lineage-compaction`，在享受 `system/RAG` 托盘冻结去重的同时 100% 字节级保留历史未签名 `tool_calls` 与多模态图片结构。
 - **多模态内联媒体投影字节豁免 (`v1.3.11`)**：精准对齐 Stravia `TailWindow` 纯文本投影算法，采用 **380 KB 投影文本上限** + **48 MB 原始 HTTP 线字节上限**双轨核算——即使压缩后当轮附带数 MB 的音频（MP3/WAV）或高清图片 Base64，也绝不误挤占热尾文本配额。
 - **五重 Fail-Closed 防封护栏**：① Stravia 进程重启纪元探针（感知上游容器/进程新纪元自动安全退回单条 User 冷启动，杜绝撞上 `COLD_START_WITH_PRIOR_ASSISTANT_TURNS`）；② `12h` 热尾最大保鲜期；③ `380 KB` 投影文本硬顶；④ 无密文裸思考块自动剥离；⑤ 原生工具轮 `thought_signature` 与 `<!--sh:...-->` 强锚完整性校验。
 
@@ -64,7 +66,7 @@ npm run test:all
 
 ### 3.2 推荐串联拓扑
 ```text
-VCPChat / DSH / New-API  --->  http://127.0.0.1:23472  (AgyChainGuard v1.3.11)
+VCPChat / DSH / New-API  --->  http://127.0.0.1:23472  (AgyChainGuard v1.3.12)
                                       │
                                       ▼
                                http://127.0.0.1:23471  (StraviaPlatform / 本地反代)
@@ -106,6 +108,7 @@ node agy-chain-guard.mjs \
 | `--mid-topic-policy <mode>` | `AGY_GUARD_MID_TOPIC_POLICY` | `passthrough_warn`（生产推荐 `bootstrap_fresh_context`） | 半路切入无磁带老话题/跨模型交接策略：`bootstrap_fresh_context`（自动打包 `<prior_context_handoff>` 干净冷启）或 `passthrough_warn` |
 | `--state-file <path>` | `AGY_GUARD_STATE_FILE` | 系统临时目录自动路径 | 活跃磁带与工具签名快照持久化文件路径 |
 | `--no-state-file` | — | `false` | 禁用磁盘状态快照（纯内存模式） |
+| `--allow-unsigned-tool-history` | `AGY_GUARD_ALLOW_UNSIGNED_TOOL_HISTORY=true` | 默认关闭 (`false`) | **仅限非 Stravia 前缀网关边车开启**：保留无 `thought_signature` 的历史 `tool_calls` 与压缩原样结构（Stravia 防封边车严禁开启） |
 | `--no-soft-lineage-compaction` | `AGY_GUARD_SOFT_LINEAGE_COMPACTION=false` | 默认开启 (`true`) | 关闭压缩后 `SoftLineage` 热尾嫁接，退回压缩即新建干净根节点 |
 | — | `AGY_GUARD_HOT_TAIL_MIN_TOKENS` | `15000` | 压缩保留热尾最小目标 Token 数 |
 | — | `AGY_GUARD_HOT_TAIL_TARGET_TOKENS` | `20000` | 压缩保留热尾标准目标 Token 数 |
@@ -124,7 +127,7 @@ node agy-chain-guard.mjs \
 ```bash
 curl -s http://127.0.0.1:23472/__guard/health | jq .
 ```
-返回当前版本号（`1.3.11`）、活跃磁带数、已缓存工具签名数、软血缘续链命中次数（`softLineageCompactionsContinued`）、跨模型同步次数、托盘去重节省字符数（`trayCharsSaved`）等实时指标。
+返回当前版本号（`1.3.12`）、活跃磁带数、已缓存工具签名数、软血缘续链命中次数（`softLineageCompactionsContinued`）、跨模型同步次数、托盘去重节省字符数（`trayCharsSaved`）等实时指标。
 
 ---
 
@@ -140,21 +143,23 @@ curl -s http://127.0.0.1:23472/__guard/health | jq .
 
 ```text
 agy-chain-guard/
-├── agy-chain-guard.mjs                         # 零依赖核心边车网关 (v1.3.11)
+├── agy-chain-guard.mjs                         # 零依赖核心边车网关 (v1.3.12)
 ├── package.json                                # Node >= 18 ESM 脚本与测试入口
 ├── deploy/
-│   ├── agy-chain-guard.service                 # Linux systemd 守护单元模板
+│   ├── agy-chain-guard.service                 # Stravia 防封主边车 systemd 守护模板 (:23472)
+│   ├── web2api-chain-guard.service             # Web2API 前缀保真边车 systemd 守护模板 (:15919)
 │   └── install-linux.sh                        # Linux 一键安装与健康校验脚本
 ├── sim/
 │   ├── stravia-canonical-core.mjs              # Stravia Canonical IR 与 SHA-256 哈希内核
 │   ├── stravia-v078-sim.mjs                    # GenerationChain / PromptAdmission 状态机仿真器
 │   └── stravia-v0710-sim.mjs                   # Stravia v0.7.10+ SoftLineage / HistoryTail / SignedTurnDigest 1:1 仿真器
 └── test/
-    ├── test-guard-hardening.mjs                # v1.2.0 ~ v1.3.11 核心单元与边界加固回归套件
+    ├── test-guard-hardening.mjs                # v1.2.0 ~ v1.3.12 核心单元与边界加固回归套件
     ├── test-ab-vcpchat-matrix.mjs              # 裸连 vs 边车多步工作负载与回滚 DAG A/B 对比矩阵
     ├── test-cross-model-sim.mjs                # A <-> B 跨模型双 DAG 交接与增量同步仿真测试
     ├── test-v1310-soft-lineage-security.mjs    # SoftLineage 五大红队防封安全压测 (RT1 ~ RT5)
-    └── test-v1311-multimedia-and-onering.mjs   # 多模态大体积 Base64 压缩续链与 OneRing 滑窗隔离回归单测
+    ├── test-v1311-multimedia-and-onering.mjs   # 多模态大体积 Base64 压缩续链与 OneRing 滑窗隔离回归单测
+    └── test-v1312-heavy-tool-tail-and-unsigned.mjs # 532KB/375KB 重度工具子步切尾双通道与双端口严格防封隔离单测
 ```
 
 ---
