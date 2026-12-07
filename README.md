@@ -64,37 +64,124 @@ cd agy-chain-guard
 npm run test:all
 ```
 
-### 3.2 推荐串联拓扑
+### 3.2 推荐串联拓扑（支持「同一份 `.mjs` 源码 + 双实例物理隔离」）
+
+如果同时接入 **StraviaPlatform**（强验签有状态网关）与 **Gemini-Web2API**（无 `thought_signature` 的服务端会话前缀匹配网关），**严禁将两者混用同一个边车运行实例**，推荐采用**「共用同一份 `/opt/agy-chain-guard/agy-chain-guard.mjs` 脚本 + 拆分为两个独立端口/独立快照的进程或容器」**并联运行：
+
 ```text
-VCPChat / DSH / New-API  --->  http://127.0.0.1:23472  (AgyChainGuard v1.3.12)
-                                      │
-                                      ▼
-                               http://127.0.0.1:23471  (StraviaPlatform / 本地反代)
+                                  ┌─► 127.0.0.1:23472 (实例 A: Stravia 防封主边车)
+                                  │     • allowUnsignedToolHistory = false [死锁防封]
+                                  │     • softLineageCompaction    = true  [子步切尾续链]
+                                  │     • midTopicPolicy           = bootstrap_fresh_context
+                                  │     • state-file               = data/agy-chain-guard-state.json
+                                  │     └─► http://127.0.0.1:23471 (StraviaPlatform v0.7.10~v0.7.13+)
+VCPChat / DSH / New-API (按渠道分流) ┤
+                                  └─► 127.0.0.1:15919 (实例 B: Web2API 前缀保真边车，可选)
+                                        • --allow-unsigned-tool-history    [保留无签名 tool_calls]
+                                        • --no-soft-lineage-compaction     [关闭 Stravia 专用热尾]
+                                        • --mid-topic-policy passthrough_warn
+                                        • state-file               = data/web2api-chain-guard-state.json
+                                        └─► http://127.0.0.1:15918 (Gemini-Web2API / 其它前缀缓存后端)
 ```
-只需将上游分发网关（如 `New-API` 对应渠道）或客户端的 OpenAI `Base URL` 指向 `http://127.0.0.1:23472`（或 `http://127.0.0.1:23472/v1`）即可。除 `/v1/chat/completions` 与 `/__guard/*` 外的所有路径（如 `/v1/models`、`/api/v1/startup`）均原样透明代理。
+
+> **为什么必须拆成两个独立运行实例？（三条硬约束）**
+> 1. **单实例单上游绑定**：每个边车进程是极简透明反代，只绑定唯一 `--upstream`（除 `/v1/chat/completions` 与 `/__guard/*` 外的 `/v1/models` 等路由均直通该上游），两个不同后端合不到同一个端口。
+> 2. **防封安全参数完全互斥**：Stravia 边车**必须死锁** `allowUnsignedToolHistory=false` 并开启 `SoftLineage` 软血缘（放行无签名 Gemini `tool_calls` 会直接撞上游 `400` 或触发风控）；而 Web2API 本身不产出 `thought_signature`，**必须开启** `--allow-unsigned-tool-history` + `--no-soft-lineage-compaction` 才能避免历史工具调用被降级成纯文本归档导致服务端 `conv_hit` 前缀断链。
+> 3. **状态快照（`--state-file`）必须物理隔离**：两个实例必须各自指定独立的 JSON 状态文件，严防无签名磁带与有签名防封磁带交叉污染。日常升级维护时**只需替换同一份 `agy-chain-guard.mjs` 文件**并重启两个轻量边车即可，上游网关全程零重启。
 
 ### 3.3 Linux 一键部署（`systemd` 常驻守护）
+
+仅部署 Stravia 主边车（默认）：
 ```bash
 chmod +x deploy/install-linux.sh
 sudo ./deploy/install-linux.sh
 ```
-或手动安装：
+同时安装/升级 Stravia 主边车 + Web2API 独立边车（按需修改 `deploy/web2api-chain-guard.service` 中的端口后执行）：
+```bash
+chmod +x deploy/install-linux.sh
+sudo ./deploy/install-linux.sh --with-web2api
+```
+或手动部署双实例（共用 `/opt/agy-chain-guard/agy-chain-guard.mjs`）：
 ```bash
 sudo mkdir -p /opt/agy-chain-guard/data
 sudo cp agy-chain-guard.mjs package.json README.md /opt/agy-chain-guard/
+
+# 实例 A：Stravia 防封主边车 (:23472 -> :23471)
 sudo cp deploy/agy-chain-guard.service /etc/systemd/system/
+# 实例 B（可选）：Web2API 前缀保真边车 (:15919 -> :15918，可自行调整端口如 :23473 -> :8083)
+sudo cp deploy/web2api-chain-guard.service /etc/systemd/system/
+
 sudo systemctl daemon-reload
 sudo systemctl enable --now agy-chain-guard.service
+# 如启用实例 B：
+sudo systemctl enable --now web2api-chain-guard.service
+
 curl -s http://127.0.0.1:23472/__guard/health
+curl -s http://127.0.0.1:15919/__guard/health
 ```
 
-### 3.4 直接命令行启动（Windows / macOS / Linux）
+### 3.4 Docker Compose 双实例只读复用同一份 `.mjs` 示例
+若使用容器化部署，可让两个边车容器只读挂载宿主机同一份 `/opt/agy-chain-guard/agy-chain-guard.mjs`，仅区分端口、启动参数与 `data` 快照路径：
+```yaml
+services:
+  agy-chain-guard:
+    image: node:22-alpine
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - /opt/agy-chain-guard/agy-chain-guard.mjs:/app/agy-chain-guard.mjs:ro
+      - /opt/agy-chain-guard/data:/app/data
+    command:
+      - node
+      - /app/agy-chain-guard.mjs
+      - --listen
+      - 127.0.0.1:23472
+      - --upstream
+      - http://127.0.0.1:23471
+      - --mid-topic-policy
+      - bootstrap_fresh_context
+      - --state-file
+      - /app/data/agy-chain-guard-state.json
+
+  web2api-chain-guard:
+    image: node:22-alpine
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - /opt/agy-chain-guard/agy-chain-guard.mjs:/app/agy-chain-guard.mjs:ro
+      - /opt/agy-chain-guard/data:/app/data
+    command:
+      - node
+      - /app/agy-chain-guard.mjs
+      - --listen
+      - 127.0.0.1:15919
+      - --upstream
+      - http://127.0.0.1:15918
+      - --mid-topic-policy
+      - passthrough_warn
+      - --allow-unsigned-tool-history
+      - --no-soft-lineage-compaction
+      - --state-file
+      - /app/data/web2api-chain-guard-state.json
+```
+
+### 3.5 直接命令行启动（Windows / macOS / Linux）
 ```bash
+# 实例 A：面向 StraviaPlatform
 node agy-chain-guard.mjs \
   --listen 127.0.0.1:23472 \
   --upstream http://127.0.0.1:23471 \
   --mid-topic-policy bootstrap_fresh_context \
   --state-file ./data/agy-chain-guard-state.json
+
+# 实例 B（可选）：面向 Gemini-Web2API
+node agy-chain-guard.mjs \
+  --listen 127.0.0.1:15919 \
+  --upstream http://127.0.0.1:15918 \
+  --mid-topic-policy passthrough_warn \
+  --allow-unsigned-tool-history \
+  --no-soft-lineage-compaction \
+  --state-file ./data/web2api-chain-guard-state.json
 ```
 
 ---
@@ -127,13 +214,15 @@ node agy-chain-guard.mjs \
 ```bash
 curl -s http://127.0.0.1:23472/__guard/health | jq .
 ```
-返回当前版本号（`1.3.12`）、活跃磁带数、已缓存工具签名数、软血缘续链命中次数（`softLineageCompactionsContinued`）、跨模型同步次数、托盘去重节省字符数（`trayCharsSaved`）等实时指标。
+返回当前版本号（`1.3.12`）、活跃磁带数、已缓存工具签名数、软血缘续链命中次数（`softLineageCompactionsGrafted`）、跨模型同步次数、托盘去重节省字符数（`trayCharsSaved`）等实时指标。
 
 ---
 
 ## 5. 生产部署最佳实践
 
-1. **开启 `--mid-topic-policy bootstrap_fresh_context`**：推荐生产环境始终启用（`deploy/agy-chain-guard.service` 已默认配置），这样无论是从未经过边车的历史老话题半路切入，还是中途切换不同模型，都会自动清洗异构签名并以合法的 `[system, user]` 新根顺滑接入，杜绝 `400` 报错。
+1. **按上游网关类型严格分流策略（切勿混用单实例）**：
+   - **StraviaPlatform 主边车**：始终保持 `--mid-topic-policy bootstrap_fresh_context`（`deploy/agy-chain-guard.service` 默认配置）且**绝不开启** `--allow-unsigned-tool-history`，确保老话题半路切入或跨模型切换时自动清洗异构签名并以合法新根接入，杜绝 `400` 报错；
+   - **Gemini-Web2API 独立边车**：使用独立端口与独立 `--state-file`，搭配 `--mid-topic-policy passthrough_warn --allow-unsigned-tool-history --no-soft-lineage-compaction`（`deploy/web2api-chain-guard.service` 默认配置），并通过 `/__guard/health` 核对两个端口的 `allowUnsignedToolHistory` 分别为 `false` 与 `true`。
 2. **前置网关重试建议**：建议将 `New-API` 等分发层对应有状态渠道的自动重试次数设为 `0`（或仅在首包前非 200 错误切渠道），避免流中途异常时盲目重放破坏会话状态。
 3. **长工具链轮数配置**：若在 `VCPToolBox` 中频繁执行超过 5 步的连续工具调用，建议将 `MaxVCPLoopStream` 调大至 `10~15`，使单轮工具闭环更充裕。
 
