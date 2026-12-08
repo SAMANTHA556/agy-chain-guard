@@ -47,7 +47,7 @@ import zlib from 'node:zlib';
 // - Bounded memory: LRU tape eviction + idle TTL + maxBodyBytes guard.
 // ============================================================================
 
-const GUARD_VERSION = '1.3.12';
+const GUARD_VERSION = '1.4.0';
 const DEFAULT_MAX_TAPES = 128;
 const DEFAULT_TAPE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024; // 64 MB
@@ -59,7 +59,9 @@ const DEFAULT_SOFT_LINEAGE_MAX_WIRE_BYTES = 48 * 1024 * 1024; // 48 MB raw HTTP 
 const DEFAULT_SOFT_LINEAGE_MAX_AGE_MS = 12 * 60 * 60 * 1000; // 12h ceiling (< 24h Stravia SoftLineage TTL)
 const STRAVIA_MIN_MATCH_BYTES = 256;
 const STRAVIA_MIN_ANSWER_BYTES = 64;
-const STRAVIA_SH_MARKER_REGEX = /<!--sh:([a-z0-9]{16,64})-->/gi;
+const STRAVIA_SH_MARKER_REGEX = /<!--sh:([a-z0-9_-]{16,128})-->/gi;
+const STRAVIA_SP_MARKER_REGEX = /<!--sp:([a-z0-9_-]{8,128})-->/gi;
+const STRAVIA_ANY_VAULT_MARKER_REGEX = /<!--(?:sh|sp):([a-z0-9_-]{8,128})-->/gi;
 const DEFAULT_KEEPALIVE_MIN_MS = 38 * 1000; // 38s post-header lower bound (anti-metronome jitter)
 const DEFAULT_KEEPALIVE_MAX_MS = 52 * 1000; // 52s post-header upper bound (<60s NAT & inside 100s CF Edge)
 const DEFAULT_PRE_HEADER_KEEPALIVE_MIN_MS = 70 * 1000; // 70s pre-header delay (preserves <70s HTTP 5xx retry window while beating 100s CF 524)
@@ -1858,6 +1860,32 @@ export function hasStraviaShMarker(rawText) {
   return STRAVIA_SH_MARKER_REGEX.test(rawText);
 }
 
+export function hasStraviaSpMarker(rawText) {
+  if (typeof rawText !== 'string' || !rawText.includes('<!--sp:')) return false;
+  STRAVIA_SP_MARKER_REGEX.lastIndex = 0;
+  return STRAVIA_SP_MARKER_REGEX.test(rawText);
+}
+
+export function hasAnyStraviaVaultMarker(rawText) {
+  if (typeof rawText !== 'string' || (!rawText.includes('<!--sh:') && !rawText.includes('<!--sp:'))) {
+    return false;
+  }
+  STRAVIA_ANY_VAULT_MARKER_REGEX.lastIndex = 0;
+  return STRAVIA_ANY_VAULT_MARKER_REGEX.test(rawText);
+}
+
+export function messageHasStraviaVaultMarker(msg) {
+  if (!msg || typeof msg !== 'object') return false;
+  const rc =
+    typeof msg.reasoning_content === 'string'
+      ? msg.reasoning_content
+      : typeof msg.reasoning === 'string'
+        ? msg.reasoning
+        : '';
+  if (hasAnyStraviaVaultMarker(rc)) return true;
+  return hasAnyStraviaVaultMarker(extractTextFromContent(msg.content));
+}
+
 export function measureMessageUtf8Bytes(msg) {
   if (!msg || typeof msg !== 'object') return 0;
   return Buffer.byteLength(JSON.stringify(msg), 'utf8');
@@ -1937,6 +1965,7 @@ export function sanitizeHotTailAssistantForSoftLineage(
   msg,
   {
     requireGeminiToolSignatures = false,
+    trustStraviaVaultedToolMarkers = true,
     signedToolCallsById = null,
     signedToolCallsByCallSig = null,
   } = {}
@@ -1944,6 +1973,7 @@ export function sanitizeHotTailAssistantForSoftLineage(
   const cloned = structuredClone(msg);
   let bareReasoningStripped = false;
   let missingToolSignature = false;
+  let vaultedByStraviaMarker = false;
 
   const rc =
     typeof cloned.reasoning_content === 'string'
@@ -1951,7 +1981,11 @@ export function sanitizeHotTailAssistantForSoftLineage(
       : typeof cloned.reasoning === 'string'
         ? cloned.reasoning
         : '';
-  if (rc.length > 0 && !hasStraviaShMarker(rc)) {
+  const hasVaultMarkerInRc = hasAnyStraviaVaultMarker(rc);
+  const hasVaultMarkerInMsg =
+    hasVaultMarkerInRc || hasAnyStraviaVaultMarker(extractTextFromContent(cloned.content));
+
+  if (rc.length > 0 && !hasVaultMarkerInRc) {
     delete cloned.reasoning_content;
     delete cloned.reasoning;
     delete cloned.reasoning_details;
@@ -1976,6 +2010,10 @@ export function sanitizeHotTailAssistantForSoftLineage(
         merged.extra_content = mergeExtraContent(merged.extra_content, cached.extra_content);
         return merged;
       }
+      if (trustStraviaVaultedToolMarkers && hasVaultMarkerInMsg) {
+        vaultedByStraviaMarker = true;
+        return tc;
+      }
       if (requireGeminiToolSignatures) {
         missingToolSignature = true;
       }
@@ -1987,6 +2025,7 @@ export function sanitizeHotTailAssistantForSoftLineage(
     message: cloned,
     bareReasoningStripped,
     missingToolSignature,
+    vaultedByStraviaMarker,
   };
 }
 
@@ -2169,6 +2208,7 @@ export function extractRetainedHotTailFromCommitted(
     targetTokens = DEFAULT_HOT_TAIL_TARGET_TOKENS,
     maxTokens = DEFAULT_HOT_TAIL_MAX_TOKENS,
     maxBytes = DEFAULT_SOFT_LINEAGE_MAX_PAYLOAD_BYTES,
+    trustStraviaVaultedToolMarkers = true,
     signedToolCallsById = null,
     signedToolCallsByCallSig = null,
   } = {}
@@ -2224,11 +2264,13 @@ export function extractRetainedHotTailFromCommitted(
   for (const g of realGroups) {
     const cleanedMsgs = [];
     let strippedInGroup = 0;
+    let vaultedInGroup = 0;
     let groupInvalid = false;
     for (const m of g.messages) {
       if (m.role === 'assistant') {
         const res = sanitizeHotTailAssistantForSoftLineage(m, {
           requireGeminiToolSignatures: requireGeminiSigs,
+          trustStraviaVaultedToolMarkers,
           signedToolCallsById,
           signedToolCallsByCallSig,
         });
@@ -2237,6 +2279,7 @@ export function extractRetainedHotTailFromCommitted(
           break;
         }
         if (res.bareReasoningStripped) strippedInGroup++;
+        if (res.vaultedByStraviaMarker) vaultedInGroup++;
         cleanedMsgs.push(res.message);
       } else {
         cleanedMsgs.push(structuredClone(m));
@@ -2259,6 +2302,7 @@ export function extractRetainedHotTailFromCommitted(
       wireBytes: gWireBytes,
       tokens: gTokens,
       bareReasoningStripped: strippedInGroup,
+      vaultedToolTurns: vaultedInGroup,
     });
   }
 
@@ -2362,6 +2406,21 @@ export function extractRetainedHotTailFromCommitted(
   }
 
   const anchorFps = new Set(selected.map((x) => x.anchorFp).filter(Boolean));
+  let straviaVaultedToolTurnsCount = 0;
+  if (trustStraviaVaultedToolMarkers) {
+    for (const m of finalMessages) {
+      if (
+        m &&
+        m.role === 'assistant' &&
+        Array.isArray(m.tool_calls) &&
+        m.tool_calls.length > 0 &&
+        m.tool_calls.some((tc) => !tc?.extra_content?.google?.thought_signature) &&
+        messageHasStraviaVaultMarker(m)
+      ) {
+        straviaVaultedToolTurnsCount++;
+      }
+    }
+  }
   return {
     ok: true,
     messages: finalMessages,
@@ -2369,6 +2428,7 @@ export function extractRetainedHotTailFromCommitted(
     tokens: accTokens,
     groupCount: selected.length,
     bareReasoningStrippedCount: strippedCount,
+    straviaVaultedToolTurnsCount,
     anchorFps,
   };
 }
@@ -2482,9 +2542,19 @@ export function probeLocalLinuxStraviaEpoch(upstreamUrl) {
 
 export class AgyChainGuard {
   constructor(options = {}) {
+    this.gatewayProfile =
+      typeof options.gatewayProfile === 'string' && options.gatewayProfile.trim()
+        ? options.gatewayProfile.trim()
+        : 'default';
+    this.configPath =
+      typeof options.configPath === 'string' && options.configPath.trim()
+        ? path.resolve(options.configPath.trim())
+        : null;
     this.upstreamUrl = String(options.upstreamUrl || '').replace(/\/+$/, '');
     this.midTopicPolicy = options.midTopicPolicy || 'passthrough_warn';
     this.allowUnsignedToolHistory = Boolean(options.allowUnsignedToolHistory);
+    this.trustStraviaVaultedToolMarkers = options.trustStraviaVaultedToolMarkers !== false;
+    this.preserveFrozenSystemOnFallback = options.preserveFrozenSystemOnFallback !== false;
     this.maxTapes = Number.isInteger(options.maxTapes) && options.maxTapes > 0 ? options.maxTapes : DEFAULT_MAX_TAPES;
     this.tapeTtlMs = Number.isInteger(options.tapeTtlMs) && options.tapeTtlMs > 0 ? options.tapeTtlMs : DEFAULT_TAPE_TTL_MS;
     this.maxBodyBytes = Number.isInteger(options.maxBodyBytes) && options.maxBodyBytes > 0 ? options.maxBodyBytes : DEFAULT_MAX_BODY_BYTES;
@@ -2581,7 +2651,10 @@ export class AgyChainGuard {
       compactionsHandled: 0,
       softLineageCompactionsGrafted: 0,
       softLineageColdFallbacks: 0,
+      softLineageFallbackFrozenSystemPreserved: 0,
+      softLineageFallbackReasons: {},
       softLineageBareReasoningStripped: 0,
+      straviaVaultedToolTurnsGrafted: 0,
       auxiliaryCompactionsBypassed: 0,
       modelSwitchesHandled: 0,
       toolModeSwitchesHandled: 0,
@@ -2795,6 +2868,7 @@ export class AgyChainGuard {
       targetTokens: this.hotTailTargetTokens,
       maxTokens: this.hotTailMaxTokens,
       maxBytes: remainingHotTailBytes,
+      trustStraviaVaultedToolMarkers: this.trustStraviaVaultedToolMarkers,
       signedToolCallsById: graftedTrack.signedToolCallsById,
       signedToolCallsByCallSig: graftedTrack.signedToolCallsByCallSig,
     });
@@ -2842,6 +2916,7 @@ export class AgyChainGuard {
       graftedTrack,
       outboundMessages,
       bareReasoningStrippedCount: hotTail.bareReasoningStrippedCount,
+      straviaVaultedToolTurnsCount: hotTail.straviaVaultedToolTurnsCount || 0,
       hotTailBytes: hotTail.bytes,
       hotTailTokens: hotTail.tokens,
     };
@@ -3294,7 +3369,9 @@ export class AgyChainGuard {
       isCompactionReanchor: false,
       isSoftLineageCompactionGrafted: false,
       isSoftLineageColdFallback: false,
+      isFallbackFrozenSystemPreserved: false,
       bareReasoningStripped: 0,
+      straviaVaultedToolTurnsGrafted: 0,
       softLineageFallbackReason: null,
       isModelSwitch,
       isToolModeSwitch: false,
@@ -3486,6 +3563,7 @@ export class AgyChainGuard {
           if (softPlan.ok) {
             pendingStats.isSoftLineageCompactionGrafted = true;
             pendingStats.bareReasoningStripped = softPlan.bareReasoningStrippedCount;
+            pendingStats.straviaVaultedToolTurnsGrafted = softPlan.straviaVaultedToolTurnsCount || 0;
             return {
               topicKey,
               requestedModel,
@@ -3512,19 +3590,38 @@ export class AgyChainGuard {
       const hasPriorHistory = topicScopedMsgs.some(
         (m) => m && (m.role === 'assistant' || m.role === 'tool')
       );
+      const canInheritFrozenFromCompaction = Boolean(
+        this.preserveFrozenSystemOnFallback &&
+          pendingStats.isCompactionReanchor &&
+          prevTrackBeforeCompaction &&
+          !isModelSwitch &&
+          !pendingStats.isToolModeSwitch &&
+          Array.isArray(prevTrackBeforeCompaction.frozenSystemMessages) &&
+          prevTrackBeforeCompaction.frozenSystemMessages.length > 0
+      );
+      if (canInheritFrozenFromCompaction) {
+        pendingStats.isFallbackFrozenSystemPreserved = true;
+      }
+
       workingTrack = {
         model: requestedModel,
-        frozenSystemMessages: incomingSysMsgs,
-        frozenSystemJoined: currentSysJoined,
-        frozenControls: {
-          temperature: body.temperature,
-          top_p: body.top_p,
-          reasoning_effort: body.reasoning_effort,
-          tools: body.tools ? structuredClone(body.tools) : undefined,
-          tool_choice: body.tool_choice ? structuredClone(body.tool_choice) : undefined,
-          toolsFp: incomingToolsFp,
-        },
-        turnSeq: 1,
+        frozenSystemMessages: canInheritFrozenFromCompaction
+          ? structuredClone(prevTrackBeforeCompaction.frozenSystemMessages)
+          : incomingSysMsgs,
+        frozenSystemJoined: canInheritFrozenFromCompaction
+          ? prevTrackBeforeCompaction.frozenSystemJoined
+          : currentSysJoined,
+        frozenControls: canInheritFrozenFromCompaction
+          ? structuredClone(prevTrackBeforeCompaction.frozenControls)
+          : {
+              temperature: body.temperature,
+              top_p: body.top_p,
+              reasoning_effort: body.reasoning_effort,
+              tools: body.tools ? structuredClone(body.tools) : undefined,
+              tool_choice: body.tool_choice ? structuredClone(body.tool_choice) : undefined,
+              toolsFp: incomingToolsFp,
+            },
+        turnSeq: canInheritFrozenFromCompaction ? (prevTrackBeforeCompaction.turnSeq || 1) + 1 : 1,
         seenTrayHashes: new Set(),
         seenRagMeta: new Map(),
         seenSysHashes: new Set(),
@@ -3534,9 +3631,18 @@ export class AgyChainGuard {
         committedMessages: [],
         anchorCheckpoints: [],
         lastCommittedAt: 0,
-        lastStraviaEpoch: null,
+        lastStraviaEpoch: canInheritFrozenFromCompaction
+          ? prevTrackBeforeCompaction.lastStraviaEpoch || null
+          : null,
       };
       recordDshDerivedHashes(topicScopedMsgs, workingTrack.seenDshDerivedHashes);
+      const fallbackSysDiff = canInheritFrozenFromCompaction
+        ? computeSystemDiff(
+            workingTrack.frozenSystemJoined,
+            currentSysJoined,
+            workingTrack.seenSysHashes
+          )
+        : '';
 
       const outboundMessages = [];
       if (workingTrack.frozenSystemMessages.length > 0) {
@@ -3590,6 +3696,7 @@ export class AgyChainGuard {
         }
         const handoffPrefix = [
           oneRingHandoffBlock,
+          fallbackSysDiff,
           transcript ? `<prior_context_handoff>\n${transcript}\n</prior_context_handoff>` : '',
           trayBlock,
           latestReminderBlock,
@@ -3632,7 +3739,9 @@ export class AgyChainGuard {
         pendingStats.trayDistantRecallsWoken += trayMetrics.distantRecallsWoken;
         pendingStats.trayNotFoundEchoesFiltered += trayMetrics.notFoundEchoesFiltered;
         pendingStats.trayCharsSaved += trayMetrics.charsSaved;
-        const latestTurnAdditions = [trayBlock, latestReminderBlock, latestOneRingNotice].filter(Boolean).join('\n\n');
+        const latestTurnAdditions = [fallbackSysDiff, trayBlock, latestReminderBlock, latestOneRingNotice]
+          .filter(Boolean)
+          .join('\n\n');
 
         const archiveBlocksCount = sanitizedHistory.filter(isArchivedToolExecutionUser).length;
         if (archiveBlocksCount > 0) {
@@ -3959,9 +4068,20 @@ export class AgyChainGuard {
     if (pendingStats.isRewind) this.stats.rewindsDetected++;
     if (pendingStats.isCompactionReanchor) this.stats.compactionsHandled++;
     if (pendingStats.isSoftLineageCompactionGrafted) this.stats.softLineageCompactionsGrafted++;
-    if (pendingStats.isSoftLineageColdFallback) this.stats.softLineageColdFallbacks++;
+    if (pendingStats.isSoftLineageColdFallback) {
+      this.stats.softLineageColdFallbacks++;
+      const rKey = pendingStats.softLineageFallbackReason || 'unknown';
+      this.stats.softLineageFallbackReasons[rKey] =
+        (this.stats.softLineageFallbackReasons[rKey] || 0) + 1;
+    }
+    if (pendingStats.isFallbackFrozenSystemPreserved) {
+      this.stats.softLineageFallbackFrozenSystemPreserved++;
+    }
     if (pendingStats.bareReasoningStripped > 0) {
       this.stats.softLineageBareReasoningStripped += pendingStats.bareReasoningStripped;
+    }
+    if (pendingStats.straviaVaultedToolTurnsGrafted > 0) {
+      this.stats.straviaVaultedToolTurnsGrafted += pendingStats.straviaVaultedToolTurnsGrafted;
     }
     if (pendingStats.isModelSwitch) this.stats.modelSwitchesHandled++;
     if (pendingStats.isToolModeSwitch) this.stats.toolModeSwitchesHandled++;
@@ -4478,9 +4598,13 @@ export function startAgyChainGuardServer(options = {}) {
           {
             ok: true,
             version: GUARD_VERSION,
+            gatewayProfile: guard.gatewayProfile,
+            configPath: guard.configPath,
             upstreamUrl: guard.upstreamUrl,
             midTopicPolicy: guard.midTopicPolicy,
             allowUnsignedToolHistory: guard.allowUnsignedToolHistory,
+            trustStraviaVaultedToolMarkers: guard.trustStraviaVaultedToolMarkers,
+            preserveFrozenSystemOnFallback: guard.preserveFrozenSystemOnFallback,
             softLineageCompaction: guard.softLineageCompaction,
             hotTailTokenRange: [guard.hotTailMinTokens, guard.hotTailTargetTokens, guard.hotTailMaxTokens],
             softLineageMaxPayloadBytes: guard.softLineageMaxPayloadBytes,
@@ -5039,71 +5163,140 @@ export function startAgyChainGuardServer(options = {}) {
   });
 }
 
-function parseCliArgs(argv) {
-  const opts = {
-    host: process.env.AGY_GUARD_HOST || '127.0.0.1',
-    port: Number(process.env.AGY_GUARD_PORT || 23472),
-    upstreamUrl: process.env.AGY_GUARD_UPSTREAM || 'http://127.0.0.1:23471',
-    midTopicPolicy: process.env.AGY_GUARD_MID_TOPIC_POLICY || 'passthrough_warn',
-    allowUnsignedToolHistory:
-      String(process.env.AGY_GUARD_ALLOW_UNSIGNED_TOOL_HISTORY ?? 'false').toLowerCase() === 'true',
-    maxTapes: Number(process.env.AGY_GUARD_MAX_TAPES || DEFAULT_MAX_TAPES),
-    maxBodyMb: Number(process.env.AGY_GUARD_MAX_BODY_MB || 64),
-    keepAliveMinMs: Number(process.env.AGY_GUARD_KEEPALIVE_MIN_MS ?? DEFAULT_KEEPALIVE_MIN_MS),
-    keepAliveMaxMs: Number(process.env.AGY_GUARD_KEEPALIVE_MAX_MS ?? DEFAULT_KEEPALIVE_MAX_MS),
-    preHeaderKeepAliveMinMs:
-      process.env.AGY_GUARD_PRE_HEADER_KEEPALIVE_MIN_MS !== undefined
-        ? Number(process.env.AGY_GUARD_PRE_HEADER_KEEPALIVE_MIN_MS)
-        : undefined,
-    preHeaderKeepAliveMaxMs:
-      process.env.AGY_GUARD_PRE_HEADER_KEEPALIVE_MAX_MS !== undefined
-        ? Number(process.env.AGY_GUARD_PRE_HEADER_KEEPALIVE_MAX_MS)
-        : undefined,
-    upstreamHeadersTimeoutMs: Number(
-      process.env.AGY_GUARD_UPSTREAM_HEADERS_TIMEOUT_MS ?? DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS
-    ),
-    upstreamBodyTimeoutMs: Number(
-      process.env.AGY_GUARD_UPSTREAM_BODY_TIMEOUT_MS ?? DEFAULT_UPSTREAM_BODY_TIMEOUT_MS
-    ),
-    preDoneDrainMs: Number(process.env.AGY_GUARD_PRE_DONE_DRAIN_MS ?? DEFAULT_PRE_DONE_DRAIN_MS),
-    softLineageCompaction:
-      String(process.env.AGY_GUARD_SOFT_LINEAGE_COMPACTION ?? 'true').toLowerCase() !== 'false',
-    hotTailMinTokens:
-      process.env.AGY_GUARD_HOT_TAIL_MIN_TOKENS !== undefined
-        ? Number(process.env.AGY_GUARD_HOT_TAIL_MIN_TOKENS)
-        : DEFAULT_HOT_TAIL_MIN_TOKENS,
-    hotTailTargetTokens:
-      process.env.AGY_GUARD_HOT_TAIL_TARGET_TOKENS !== undefined
-        ? Number(process.env.AGY_GUARD_HOT_TAIL_TARGET_TOKENS)
-        : DEFAULT_HOT_TAIL_TARGET_TOKENS,
-    hotTailMaxTokens:
-      process.env.AGY_GUARD_HOT_TAIL_MAX_TOKENS !== undefined
-        ? Number(process.env.AGY_GUARD_HOT_TAIL_MAX_TOKENS)
-        : DEFAULT_HOT_TAIL_MAX_TOKENS,
-    softLineageMaxPayloadBytes:
-      process.env.AGY_GUARD_SOFT_LINEAGE_MAX_PAYLOAD_BYTES !== undefined
-        ? Number(process.env.AGY_GUARD_SOFT_LINEAGE_MAX_PAYLOAD_BYTES)
-        : DEFAULT_SOFT_LINEAGE_MAX_PAYLOAD_BYTES,
-    softLineageMaxAgeMs:
-      process.env.AGY_GUARD_SOFT_LINEAGE_MAX_AGE_MS !== undefined
-        ? Number(process.env.AGY_GUARD_SOFT_LINEAGE_MAX_AGE_MS)
-        : DEFAULT_SOFT_LINEAGE_MAX_AGE_MS,
-    straviaEpochFile: process.env.AGY_GUARD_STRAVIA_EPOCH_FILE || null,
-    stateSnapshotPath: process.env.AGY_GUARD_STATE_FILE,
-    noStateFile: false,
+function applyListenSpec(targetOpts, listenVal) {
+  if (typeof listenVal !== 'string' || !listenVal.trim()) return;
+  const val = listenVal.trim();
+  const lastColon = val.lastIndexOf(':');
+  if (lastColon !== -1) {
+    targetOpts.host = val.slice(0, lastColon);
+    targetOpts.port = Number(val.slice(lastColon + 1));
+  } else {
+    targetOpts.port = Number(val);
+  }
+}
+
+export function loadGuardConfigFile(configFilePath) {
+  const resolved = path.resolve(configFilePath);
+  const raw = fs.readFileSync(resolved, 'utf8');
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Invalid guard config JSON object at ${resolved}`);
+  }
+  return { resolvedPath: resolved, config: parsed };
+}
+
+export function parseCliArgs(argv, env = process.env) {
+  let explicitConfigArg = env.AGY_GUARD_CONFIG || null;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--config' && argv[i + 1]) {
+      explicitConfigArg = argv[++i];
+    }
+  }
+
+  let fileCfg = {};
+  let resolvedConfigPath = null;
+  if (explicitConfigArg) {
+    const loaded = loadGuardConfigFile(explicitConfigArg);
+    resolvedConfigPath = loaded.resolvedPath;
+    fileCfg = loaded.config;
+  }
+
+  const pickBool = (cfgVal, envVal, defaultBool) => {
+    if (typeof cfgVal === 'boolean') return cfgVal;
+    if (envVal !== undefined) return String(envVal).toLowerCase() === 'true';
+    return defaultBool;
   };
+  const pickNum = (cfgVal, envVal, defaultNum) => {
+    if (Number.isFinite(cfgVal)) return Number(cfgVal);
+    if (envVal !== undefined && envVal !== '') return Number(envVal);
+    return defaultNum;
+  };
+
+  const opts = {
+    gatewayProfile: fileCfg.gatewayProfile || env.AGY_GUARD_PROFILE || 'default',
+    configPath: resolvedConfigPath,
+    host: fileCfg.host || env.AGY_GUARD_HOST || '127.0.0.1',
+    port: pickNum(fileCfg.port, env.AGY_GUARD_PORT, 23472),
+    upstreamUrl: fileCfg.upstreamUrl || env.AGY_GUARD_UPSTREAM || 'http://127.0.0.1:23471',
+    midTopicPolicy: fileCfg.midTopicPolicy || env.AGY_GUARD_MID_TOPIC_POLICY || 'passthrough_warn',
+    allowUnsignedToolHistory: pickBool(
+      fileCfg.allowUnsignedToolHistory,
+      env.AGY_GUARD_ALLOW_UNSIGNED_TOOL_HISTORY,
+      false
+    ),
+    trustStraviaVaultedToolMarkers: pickBool(
+      fileCfg.trustStraviaVaultedToolMarkers,
+      env.AGY_GUARD_TRUST_STRAVIA_VAULTED_TOOL_MARKERS,
+      true
+    ),
+    preserveFrozenSystemOnFallback: pickBool(
+      fileCfg.preserveFrozenSystemOnFallback,
+      env.AGY_GUARD_PRESERVE_FROZEN_SYSTEM_ON_FALLBACK,
+      true
+    ),
+    maxTapes: pickNum(fileCfg.maxTapes, env.AGY_GUARD_MAX_TAPES, DEFAULT_MAX_TAPES),
+    maxBodyMb: pickNum(fileCfg.maxBodyMb, env.AGY_GUARD_MAX_BODY_MB, 64),
+    keepAliveMinMs: pickNum(fileCfg.keepAliveMinMs, env.AGY_GUARD_KEEPALIVE_MIN_MS, DEFAULT_KEEPALIVE_MIN_MS),
+    keepAliveMaxMs: pickNum(fileCfg.keepAliveMaxMs, env.AGY_GUARD_KEEPALIVE_MAX_MS, DEFAULT_KEEPALIVE_MAX_MS),
+    preHeaderKeepAliveMinMs: pickNum(
+      fileCfg.preHeaderKeepAliveMinMs,
+      env.AGY_GUARD_PRE_HEADER_KEEPALIVE_MIN_MS,
+      undefined
+    ),
+    preHeaderKeepAliveMaxMs: pickNum(
+      fileCfg.preHeaderKeepAliveMaxMs,
+      env.AGY_GUARD_PRE_HEADER_KEEPALIVE_MAX_MS,
+      undefined
+    ),
+    upstreamHeadersTimeoutMs: pickNum(
+      fileCfg.upstreamHeadersTimeoutMs,
+      env.AGY_GUARD_UPSTREAM_HEADERS_TIMEOUT_MS,
+      DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS
+    ),
+    upstreamBodyTimeoutMs: pickNum(
+      fileCfg.upstreamBodyTimeoutMs,
+      env.AGY_GUARD_UPSTREAM_BODY_TIMEOUT_MS,
+      DEFAULT_UPSTREAM_BODY_TIMEOUT_MS
+    ),
+    preDoneDrainMs: pickNum(fileCfg.preDoneDrainMs, env.AGY_GUARD_PRE_DONE_DRAIN_MS, DEFAULT_PRE_DONE_DRAIN_MS),
+    softLineageCompaction:
+      typeof fileCfg.softLineageCompaction === 'boolean'
+        ? fileCfg.softLineageCompaction
+        : String(env.AGY_GUARD_SOFT_LINEAGE_COMPACTION ?? 'true').toLowerCase() !== 'false',
+    hotTailMinTokens: pickNum(fileCfg.hotTailMinTokens, env.AGY_GUARD_HOT_TAIL_MIN_TOKENS, DEFAULT_HOT_TAIL_MIN_TOKENS),
+    hotTailTargetTokens: pickNum(
+      fileCfg.hotTailTargetTokens,
+      env.AGY_GUARD_HOT_TAIL_TARGET_TOKENS,
+      DEFAULT_HOT_TAIL_TARGET_TOKENS
+    ),
+    hotTailMaxTokens: pickNum(fileCfg.hotTailMaxTokens, env.AGY_GUARD_HOT_TAIL_MAX_TOKENS, DEFAULT_HOT_TAIL_MAX_TOKENS),
+    softLineageMaxPayloadBytes: pickNum(
+      fileCfg.softLineageMaxPayloadBytes,
+      env.AGY_GUARD_SOFT_LINEAGE_MAX_PAYLOAD_BYTES,
+      DEFAULT_SOFT_LINEAGE_MAX_PAYLOAD_BYTES
+    ),
+    softLineageMaxAgeMs: pickNum(
+      fileCfg.softLineageMaxAgeMs,
+      env.AGY_GUARD_SOFT_LINEAGE_MAX_AGE_MS,
+      DEFAULT_SOFT_LINEAGE_MAX_AGE_MS
+    ),
+    straviaEpochFile: fileCfg.straviaEpochFile ?? env.AGY_GUARD_STRAVIA_EPOCH_FILE ?? null,
+    stateSnapshotPath: fileCfg.stateSnapshotPath ?? env.AGY_GUARD_STATE_FILE,
+    noStateFile: Boolean(fileCfg.noStateFile),
+  };
+
+  if (fileCfg.listen) {
+    applyListenSpec(opts, fileCfg.listen);
+  }
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--listen' && argv[i + 1]) {
-      const val = argv[++i];
-      const lastColon = val.lastIndexOf(':');
-      if (lastColon !== -1) {
-        opts.host = val.slice(0, lastColon);
-        opts.port = Number(val.slice(lastColon + 1));
-      } else {
-        opts.port = Number(val);
-      }
+    if (arg === '--config' && argv[i + 1]) {
+      i++;
+    } else if (arg === '--profile' && argv[i + 1]) {
+      opts.gatewayProfile = argv[++i];
+    } else if (arg === '--listen' && argv[i + 1]) {
+      applyListenSpec(opts, argv[++i]);
     } else if (arg === '--upstream' && argv[i + 1]) {
       opts.upstreamUrl = argv[++i];
     } else if (arg === '--mid-topic-policy' && argv[i + 1]) {
@@ -5128,8 +5321,16 @@ function parseCliArgs(argv) {
       opts.preDoneDrainMs = Number(argv[++i]);
     } else if (arg === '--no-soft-lineage-compaction') {
       opts.softLineageCompaction = false;
+    } else if (arg === '--soft-lineage-compaction') {
+      opts.softLineageCompaction = true;
     } else if (arg === '--allow-unsigned-tool-history') {
       opts.allowUnsignedToolHistory = true;
+    } else if (arg === '--no-allow-unsigned-tool-history') {
+      opts.allowUnsignedToolHistory = false;
+    } else if (arg === '--no-trust-stravia-vaulted-tool-markers') {
+      opts.trustStraviaVaultedToolMarkers = false;
+    } else if (arg === '--no-preserve-frozen-system-on-fallback') {
+      opts.preserveFrozenSystemOnFallback = false;
     } else if (arg === '--stravia-epoch-file' && argv[i + 1]) {
       opts.straviaEpochFile = argv[++i];
     } else if (arg === '--state-file' && argv[i + 1]) {
@@ -5147,11 +5348,15 @@ function parseCliArgs(argv) {
       : path.join(os.tmpdir(), `agy-chain-guard-state-${safeHost}-${opts.port}.json`);
 
   return {
+    gatewayProfile: opts.gatewayProfile,
+    configPath: opts.configPath,
     host: opts.host,
     port: opts.port,
     upstreamUrl: opts.upstreamUrl,
     midTopicPolicy: opts.midTopicPolicy,
     allowUnsignedToolHistory: opts.allowUnsignedToolHistory,
+    trustStraviaVaultedToolMarkers: opts.trustStraviaVaultedToolMarkers,
+    preserveFrozenSystemOnFallback: opts.preserveFrozenSystemOnFallback,
     maxTapes: opts.maxTapes,
     maxBodyBytes: opts.maxBodyMb * 1024 * 1024,
     keepAliveMinMs: opts.keepAliveMinMs,
@@ -5180,7 +5385,7 @@ if (isMainModule) {
   startAgyChainGuardServer(cliOpts)
     .then(({ url, guard }) => {
       console.log(
-        `[agy-chain-guard v${GUARD_VERSION}] listening on ${url} -> upstream ${guard.upstreamUrl} (midTopicPolicy=${guard.midTopicPolicy}, allowUnsignedToolHistory=${guard.allowUnsignedToolHistory}, softLineage=${guard.softLineageCompaction}, maxTapes=${guard.maxTapes}, preHeaderKeepAlive=${guard.preHeaderKeepAliveMinMs}-${guard.preHeaderKeepAliveMaxMs}ms, keepAlive=${guard.keepAliveMinMs}-${guard.keepAliveMaxMs}ms, upstreamTimeout=${guard.upstreamHeadersTimeoutMs}/${guard.upstreamBodyTimeoutMs}ms, drain=${guard.preDoneDrainMs}ms, stateSnapshot=${guard.stateSnapshotPath || 'off'}, restoredTapes=${guard.stats.tapesRestored}, restoredSigs=${guard.stats.signaturesRestored})`
+        `[agy-chain-guard v${GUARD_VERSION}] profile=${guard.gatewayProfile} config=${guard.configPath || 'cli/env'} listening on ${url} -> upstream ${guard.upstreamUrl} (midTopicPolicy=${guard.midTopicPolicy}, allowUnsignedToolHistory=${guard.allowUnsignedToolHistory}, trustStraviaVault=${guard.trustStraviaVaultedToolMarkers}, preserveFrozenOnFallback=${guard.preserveFrozenSystemOnFallback}, softLineage=${guard.softLineageCompaction}, maxTapes=${guard.maxTapes}, preHeaderKeepAlive=${guard.preHeaderKeepAliveMinMs}-${guard.preHeaderKeepAliveMaxMs}ms, keepAlive=${guard.keepAliveMinMs}-${guard.keepAliveMaxMs}ms, upstreamTimeout=${guard.upstreamHeadersTimeoutMs}/${guard.upstreamBodyTimeoutMs}ms, drain=${guard.preDoneDrainMs}ms, stateSnapshot=${guard.stateSnapshotPath || 'off'}, restoredTapes=${guard.stats.tapesRestored}, restoredSigs=${guard.stats.signaturesRestored})`
       );
       const shutdown = (sig) => {
         const saved = guard.flushStateSnapshotSync();

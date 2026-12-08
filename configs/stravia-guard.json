@@ -1,0 +1,18 @@
+{
+  "gatewayProfile": "stravia",
+  "listen": "127.0.0.1:23472",
+  "upstreamUrl": "http://127.0.0.1:23471",
+  "midTopicPolicy": "bootstrap_fresh_context",
+  "allowUnsignedToolHistory": false,
+  "trustStraviaVaultedToolMarkers": true,
+  "preserveFrozenSystemOnFallback": true,
+  "softLineageCompaction": true,
+  "hotTailMinTokens": 15000,
+  "hotTailTargetTokens": 20000,
+  "hotTailMaxTokens": 30000,
+  "softLineageMaxPayloadBytes": 389120,
+  "softLineageMaxAgeMs": 43200000,
+  "maxTapes": 128,
+  "maxBodyMb": 64,
+  "stateSnapshotPath": "/opt/agy-chain-guard/data/agy-chain-guard-state.json"
+}

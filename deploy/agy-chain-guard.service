@@ -1,12 +1,12 @@
 [Unit]
-Description=AgyChainGuard v1.3.12 Standard OpenAI Append-Only History Adapter (Sidecar for Stravia)
+Description=AgyChainGuard v1.4.0 Stravia-Dedicated Sidecar (Isolated /opt/agy-chain-guard, 127.0.0.1:23472 -> 23471)
 After=network.target caddy.service stravia.service
 Wants=stravia.service
 
 [Service]
 Type=simple
 WorkingDirectory=/opt/agy-chain-guard
-ExecStart=/usr/bin/env node /opt/agy-chain-guard/agy-chain-guard.mjs --listen 127.0.0.1:23472 --upstream http://127.0.0.1:23471 --mid-topic-policy bootstrap_fresh_context --max-tapes 128 --max-body-mb 64 --state-file /opt/agy-chain-guard/data/agy-chain-guard-state.json
+ExecStart=/usr/bin/env node /opt/agy-chain-guard/agy-chain-guard.mjs --config /opt/agy-chain-guard/stravia-guard.json
 Restart=always
 RestartSec=2
 LimitNOFILE=65535

@@ -1,11 +1,12 @@
 [Unit]
-Description=AgyChainGuard v1.3.12 Prefix-Preserving Sidecar for Web2API / Non-Stravia Stateful Backends
-After=network.target
+Description=Web2API Chain Guard Sidecar (Isolated /opt/web2api-chain-guard, 127.0.0.1:15919 -> 15918)
+After=network.target gemini-web2api.service
+Wants=gemini-web2api.service
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/agy-chain-guard
-ExecStart=/usr/bin/env node /opt/agy-chain-guard/agy-chain-guard.mjs --listen 127.0.0.1:15919 --upstream http://127.0.0.1:15918 --mid-topic-policy passthrough_warn --allow-unsigned-tool-history --no-soft-lineage-compaction --max-tapes 128 --max-body-mb 64 --state-file /opt/agy-chain-guard/data/web2api-chain-guard-state.json
+WorkingDirectory=/opt/web2api-chain-guard
+ExecStart=/usr/bin/env node /opt/web2api-chain-guard/web2api-chain-guard.mjs --config /opt/web2api-chain-guard/web2api-guard.json
 Restart=always
 RestartSec=2
 LimitNOFILE=65535

@@ -14,7 +14,8 @@ const SOFT_LINEAGE_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_WINDOW_BYTES = 512 * 1024;
 const MIN_MATCH_BYTES = 256;
 const MIN_ANSWER_BYTES = 64;
-const SH_MARKER_RE = /<!--sh:([a-z0-9]{16,64})-->/gi;
+const SH_MARKER_RE = /<!--sh:([a-z0-9_-]{16,128})-->/gi;
+const ANY_VAULT_MARKER_RE = /<!--(?:sh|sp):([a-z0-9_-]{8,128})-->/gi;
 
 function sha256Hex(str) {
   return crypto.createHash('sha256').update(String(str ?? ''), 'utf8').digest('hex');
@@ -49,6 +50,17 @@ function extractShMarkers(text) {
   let m;
   while ((m = SH_MARKER_RE.exec(text)) !== null) {
     refs.push(m[1]);
+  }
+  return refs;
+}
+
+function extractVaultMarkers(text) {
+  const refs = [];
+  if (!text) return refs;
+  ANY_VAULT_MARKER_RE.lastIndex = 0;
+  let m;
+  while ((m = ANY_VAULT_MARKER_RE.exec(text)) !== null) {
+    refs.push(m[0]);
   }
   return refs;
 }
@@ -99,7 +111,7 @@ function projectUnitsForTailWindow(messages, { isServerDelivered = false, server
     const rc = typeof m.reasoning_content === 'string' ? m.reasoning_content : '';
 
     if (m.role === 'assistant' && rc.length > 0) {
-      const hasProjectedSh = extractShMarkers(rc).length > 0;
+      const hasProjectedSh = extractVaultMarkers(rc).length > 0;
       if (hasProjectedSh) {
         msgUnits.push({
           role: 'assistant',
@@ -241,12 +253,14 @@ function hashCanonicalCalls(toolCalls) {
 }
 
 export class StraviaV0710Simulator {
-  constructor() {
+  constructor(options = {}) {
+    this.realStraviaVaultMode = Boolean(options.realStraviaVaultMode);
     this.nowMs = 1_796_400_000_000;
     this.nextNodePk = 1;
     // Durable SQLite state (survives process restart)
     this.turnNodes = [];
     this.atomicStates = new Map(); // checkpointId -> lifecycle State
+    this.markerVault = new Map(); // fullMarkerComment -> { signatureHash, thinkingHash, visibleHash, callsHash, requiresThinkingMatch }
     // In-memory volatile SoftLineageIndex (cleared on process restart!)
     this.softLineageEntries = new Map(); // runId -> entry
     this.auditLog = [];
@@ -489,33 +503,58 @@ export class StraviaV0710Simulator {
       const callsHash = hashCanonicalCalls(m.tool_calls);
 
       if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+        const msgMarkers = [...extractVaultMarkers(rc), ...extractVaultMarkers(vis)];
+        const matchedVaultRec = msgMarkers
+          .map((mk) => this.markerVault.get(mk))
+          .find(Boolean);
+
         for (const tc of m.tool_calls) {
           const sig = tc?.extra_content?.google?.thought_signature;
-          if (!sig) {
+          if (!sig && !matchedVaultRec) {
             const err = new Error('400 Bad Request: Gemini tool_call missing thought_signature');
             err.statusCode = 400;
             throw err;
           }
-          const sigHash = sha256Hex(sig);
-          const tampered = state.signedTurns.some(
-            (rec) =>
-              rec.signatureHash === sigHash &&
-              (rec.visibleHash !== visibleHash ||
-                rec.callsHash !== callsHash ||
-                (rec.thinkingHash !== null && thinkingHash !== null && rec.thinkingHash !== thinkingHash))
-          );
-          if (tampered) {
-            const err = new Error('400 Bad Request: thought_signature stripped due to tampered assistant turn');
-            err.statusCode = 400;
-            throw err;
+          if (sig) {
+            const sigHash = sha256Hex(sig);
+            const tampered = state.signedTurns.some(
+              (rec) =>
+                rec.signatureHash === sigHash &&
+                (rec.visibleHash !== visibleHash ||
+                  rec.callsHash !== callsHash ||
+                  (rec.thinkingHash !== null && thinkingHash !== null && rec.thinkingHash !== thinkingHash))
+            );
+            if (tampered) {
+              const err = new Error('400 Bad Request: thought_signature stripped due to tampered assistant turn');
+              err.statusCode = 400;
+              throw err;
+            }
+          } else if (matchedVaultRec) {
+            const thinkingTampered = matchedVaultRec.requiresThinkingMatch
+              ? matchedVaultRec.thinkingHash !== thinkingHash
+              : matchedVaultRec.thinkingHash !== null &&
+                thinkingHash !== null &&
+                matchedVaultRec.thinkingHash !== thinkingHash;
+            const tampered =
+              matchedVaultRec.visibleHash !== visibleHash ||
+              matchedVaultRec.callsHash !== callsHash ||
+              thinkingTampered;
+            if (tampered) {
+              const err = new Error('400 Bad Request: thought_signature stripped due to tampered assistant turn');
+              err.statusCode = 400;
+              throw err;
+            }
           }
         }
       }
     }
 
-    // 3. Synthesize upstream response (with <!--sh:...--> marker & optional tool_calls / reasoning)
+    // 3. Synthesize upstream response (with <!--sh:...--> / <!--sp:...--> marker & optional tool_calls / reasoning)
+    const useVaultWire = Boolean(responseSpec.realStraviaVaultWire ?? this.realStraviaVaultMode);
+    const markerPlacement = responseSpec.markerPlacement || 'both'; // 'both' | 'rc_sp_only' | 'content_sh_only'
     const shRef = crypto.randomBytes(14).toString('hex').slice(0, 28);
-    const replyReasoning =
+    const spRef = crypto.randomBytes(12).toString('hex').slice(0, 24);
+    const baseReasoning =
       responseSpec.reasoning !== undefined
         ? responseSpec.reasoning
         : `内部推理链 step=${state.step}`;
@@ -523,7 +562,25 @@ export class StraviaV0710Simulator {
       responseSpec.content !== undefined
         ? responseSpec.content
         : `这是第 ${this.nextNodePk} 轮正常回复正文，长度超过六十四字节以满足历史尾段强匹配最小答案长度门槛。`;
-    const replyVisible = responseSpec.omitShMarker ? baseVisible : `${baseVisible}<!--sh:${shRef}-->`;
+
+    let replyReasoning = baseReasoning;
+    let replyVisible = baseVisible;
+    if (useVaultWire) {
+      if (markerPlacement === 'rc_sp_only') {
+        replyReasoning = `${baseReasoning || 'thinking'}<!--sp:${spRef}-->`;
+        replyVisible = baseVisible;
+      } else if (markerPlacement === 'content_sh_only') {
+        replyReasoning = baseReasoning;
+        replyVisible = `${baseVisible}<!--sh:${shRef}-->`;
+      } else {
+        if (baseReasoning) {
+          replyReasoning = `${baseReasoning}<!--sp:${spRef}--><!--sh:${shRef}-->`;
+        }
+        replyVisible = responseSpec.omitShMarker ? baseVisible : `${baseVisible}<!--sh:${shRef}-->`;
+      }
+    } else {
+      replyVisible = responseSpec.omitShMarker ? baseVisible : `${baseVisible}<!--sh:${shRef}-->`;
+    }
     const replySig = `sig_${crypto.randomBytes(10).toString('hex')}`;
 
     const assistantOut = {
@@ -532,23 +589,41 @@ export class StraviaV0710Simulator {
       ...(replyReasoning ? { reasoning_content: replyReasoning } : {}),
     };
     if (Array.isArray(responseSpec.toolCalls) && responseSpec.toolCalls.length > 0) {
-      assistantOut.tool_calls = responseSpec.toolCalls.map((tc, idx) => ({
-        id: tc.id || `call_${this.nextNodePk}_${idx}`,
-        type: 'function',
-        function: {
-          name: tc.name || 'vcptools',
-          arguments: typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments || {}),
-        },
-        extra_content: {
-          google: { thought_signature: idx === 0 ? replySig : `sig_${crypto.randomBytes(8).toString('hex')}` },
-        },
-      }));
+      assistantOut.tool_calls = responseSpec.toolCalls.map((tc, idx) => {
+        const callObj = {
+          id: tc.id || `call_${this.nextNodePk}_${idx}`,
+          type: 'function',
+          function: {
+            name: tc.name || 'vcptools',
+            arguments: typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments || {}),
+          },
+        };
+        if (!useVaultWire) {
+          callObj.extra_content = {
+            google: { thought_signature: idx === 0 ? replySig : `sig_${crypto.randomBytes(8).toString('hex')}` },
+          };
+        }
+        return callObj;
+      });
+    }
+
+    const recordedTurnDigest = {
+      signatureHash: sha256Hex(replySig),
+      thinkingHash: replyReasoning ? sha256Hex(replyReasoning) : null,
+      visibleHash: replyVisible ? sha256Hex(replyVisible) : null,
+      callsHash: hashCanonicalCalls(assistantOut.tool_calls),
+      requiresThinkingMatch: extractVaultMarkers(replyReasoning).length > 0,
+    };
+    for (const mk of [...extractVaultMarkers(replyReasoning), ...extractVaultMarkers(replyVisible)]) {
+      this.markerVault.set(mk, recordedTurnDigest);
     }
 
     // Record signed turn digest in lifecycle state
-    for (const sigToRecord of assistantOut.tool_calls
-      ? assistantOut.tool_calls.map((t) => t.extra_content.google.thought_signature)
-      : [replySig]) {
+    const sigsToRecord =
+      assistantOut.tool_calls && !useVaultWire
+        ? assistantOut.tool_calls.map((t) => t.extra_content.google.thought_signature)
+        : [replySig];
+    for (const sigToRecord of sigsToRecord) {
       state.signedTurns.push({
         signatureHash: sha256Hex(sigToRecord),
         thinkingHash: replyReasoning ? sha256Hex(replyReasoning) : null,

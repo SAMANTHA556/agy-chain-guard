@@ -1,0 +1,13 @@
+{
+  "gatewayProfile": "web2api",
+  "listen": "127.0.0.1:15919",
+  "upstreamUrl": "http://127.0.0.1:15918",
+  "midTopicPolicy": "passthrough_warn",
+  "allowUnsignedToolHistory": true,
+  "trustStraviaVaultedToolMarkers": false,
+  "preserveFrozenSystemOnFallback": true,
+  "softLineageCompaction": false,
+  "maxTapes": 128,
+  "maxBodyMb": 64,
+  "stateSnapshotPath": "/opt/web2api-chain-guard/data/web2api-chain-guard-state.json"
+}

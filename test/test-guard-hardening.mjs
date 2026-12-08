@@ -1649,7 +1649,7 @@ async function main() {
 
           // Verify /__guard/health reports version 1.3.3
           const healthRes = await fetch(`${v133GuardSrv.url}/__guard/health`).then((r) => r.json());
-          assert.equal(healthRes.version, '1.3.12');
+          assert.equal(healthRes.version, '1.4.0');
           assert.equal(healthRes.stats.trayDiaryEntriesDeduped >= 7, true);
         } finally {
           v133GuardSrv.server.close();
@@ -2300,7 +2300,7 @@ async function main() {
         try {
           // 0) Health endpoint version & transparent gzip proxy check
           const hResp = await (await fetch(`${srvTwoPhase.url}/__guard/health`)).json();
-          assert.equal(hResp.version, '1.3.12', 'Health version must report 1.3.11');
+          assert.equal(hResp.version, '1.4.0', 'Health version must report 1.4.0');
           const mResp = await (await fetch(`${srvTwoPhase.url}/v1/models`)).json();
           assert.equal(mResp?.data?.[0]?.id, 'gemini-4-neon', 'Gzipped upstream response must be transparently decompressed');
 
